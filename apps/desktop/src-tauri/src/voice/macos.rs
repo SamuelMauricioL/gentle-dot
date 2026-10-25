@@ -15,7 +15,7 @@
 
 use super::audio::{self, Resampler, SAMPLE_RATE};
 use super::core_audio;
-use super::{Authorization, Microphone, NativeAudio, Recognition, Recognizer, Sink, Stream, VoiceError};
+use super::{AudioSink, Authorization, Microphone, NativeAudio, Recognition, Recognizer, Sink, Stream, VoiceError};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
@@ -97,7 +97,7 @@ impl Microphone for MacMicrophone {
         }
     }
 
-    fn open(&self, device: Option<&str>, sink: Sink) -> Result<Box<dyn Stream>, VoiceError> {
+    fn open(&self, device: Option<&str>, sink: AudioSink) -> Result<Box<dyn Stream>, VoiceError> {
         // The device the user chose is a preference, not a condition: when it is refused or
         // throws, the system default is opened and the note is recorded anyway (S3).
         let (started, refused) = match attempt(device, &sink) {
@@ -173,7 +173,7 @@ fn opening(device: Option<&str>) -> String {
 }
 
 /// One attempt at opening `device`, or the system default input when it is `None`.
-fn attempt(device: Option<&str>, sink: &Sink) -> Result<Started, VoiceError> {
+fn attempt(device: Option<&str>, sink: &AudioSink) -> Result<Started, VoiceError> {
     // SAFETY: plain constructors and getters on a new engine.
     let engine = unsafe { AVAudioEngine::new() };
     // SAFETY: the engine's own input node.
@@ -200,7 +200,7 @@ fn start(
     engine: Retained<AVAudioEngine>,
     input: Retained<AVAudioInputNode>,
     device: Option<&str>,
-    sink: &Sink,
+    sink: &AudioSink,
 ) -> Result<Started, VoiceError> {
     // The device belongs to the input node's audio unit, so it is chosen before `prepare()`; the
     // format read below is then the one that device carries.

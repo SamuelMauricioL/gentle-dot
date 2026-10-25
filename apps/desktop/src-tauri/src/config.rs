@@ -14,6 +14,9 @@ pub struct DesktopConfig {
     pub shortcut: String,
     /// The microphone to record from; `None` follows the system default.
     pub voice_input: Option<VoiceInput>,
+    /// Whether the wake word listens (S1, S30.7). Off until the user turns it on in Settings, and
+    /// only then does the detector ever run.
+    pub wake_word: bool,
 }
 
 /// The microphone chosen in Settings (S4): the CoreAudio UID is the identity, the name is for
@@ -77,7 +80,8 @@ pub fn parse_config(
         let name = value.get("name")?.as_str()?.trim();
         (!uid.is_empty() && !name.is_empty()).then(|| VoiceInput { uid: uid.to_string(), name: name.to_string() })
     });
-    DesktopConfig { data_dir, port, shortcut, voice_input }
+    let wake_word = file["wake_word"].as_bool().unwrap_or(false);
+    DesktopConfig { data_dir, port, shortcut, voice_input, wake_word }
 }
 
 /// HOME keeps precedence on every platform; USERPROFILE is a Windows-only fallback.
@@ -154,6 +158,33 @@ pub fn save_shortcut(path: &Path, shortcut: &str) -> Result<(), String> {
 pub fn save_voice_input(path: &Path, input: Option<&VoiceInput>) -> Result<(), String> {
     save_with(path, |file| with_voice_input(file, input))
 }
+
+/// The text of `config.json` with `wake_word` set and every other key kept (S1).
+pub fn with_wake_word(file: Option<&str>, wake_word: bool) -> Result<String, String> {
+    let mut json = match file {
+        Some(text) => serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .ok_or(INVALID_CONFIG)?,
+        None => serde_json::json!({}),
+    };
+    json["wake_word"] = wake_word.into();
+    let text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+    Ok(text + "\n")
+}
+
+/// Saves the wake word's flag in `config.json`, the way the shortcut is saved (S33.3): one key
+/// changes, and a private temporary file is renamed over the old one.
+pub fn save_wake_word(path: &Path, wake_word: bool) -> Result<(), String> {
+    let file = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("Gentle Dot cannot read config.json ({error}), so the wake word was not saved.")),
+    };
+    let text = with_wake_word(file.as_deref(), wake_word)?;
+    write_private(path, &text).map_err(|error| format!("Gentle Dot cannot save config.json ({error})."))
+}
+
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -246,6 +277,7 @@ mod tests {
                 port: DEFAULT_PORT,
                 shortcut: DEFAULT_SHORTCUT.into(),
                 voice_input: None,
+                wake_word: false,
             }
         );
     }
@@ -318,6 +350,7 @@ mod tests {
                 port: 5000,
                 shortcut: "Shift+Super+K".into(),
                 voice_input: None,
+                wake_word: false,
             }
         );
         let config = parse_config(dir(), Some(&text), env_of(&[("GENTLE_DOT_PORT", "6000")]));
@@ -382,6 +415,36 @@ mod tests {
         assert_eq!(parse_config(dir, Some(&saved), env_of(&[])).voice_input, None);
         // A file that is not JSON is refused, as for every other key.
         assert_eq!(with_voice_input(Some("{ not json"), None), Err(INVALID_CONFIG.to_string()));
+    }
+
+    #[test]
+    fn the_wake_word_is_off_unless_the_file_says_so() {
+        assert!(!parse_config(dir(), None, env_of(&[])).wake_word);
+        assert!(!parse_config(dir(), Some(r#"{ "port": 5000 }"#), env_of(&[])).wake_word);
+        assert!(!parse_config(dir(), Some(r#"{ "wake_word": "yes" }"#), env_of(&[])).wake_word);
+        assert!(parse_config(dir(), Some(r#"{ "wake_word": true }"#), env_of(&[])).wake_word);
+    }
+
+    #[test]
+    fn saving_the_wake_word_keeps_every_other_key_and_reads_back() {
+        let text = with_wake_word(Some(r#"{ "port": 5000, "shortcut": "F5" }"#), true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json, serde_json::json!({ "port": 5000, "shortcut": "F5", "wake_word": true }));
+        assert!(parse_config(dir(), Some(&text), env_of(&[])).wake_word);
+        let off = with_wake_word(Some(&text), false).unwrap();
+        assert!(!parse_config(dir(), Some(&off), env_of(&[])).wake_word);
+        assert_eq!(with_wake_word(Some("{ not json"), true), Err(INVALID_CONFIG.to_string()));
+    }
+
+    #[test]
+    fn the_wake_word_is_saved_next_to_the_shortcut() {
+        let dir = scratch("wake");
+        let file = dir.join("config.json");
+        std::fs::write(&file, r#"{ "port": 5000 }"#).unwrap();
+        save_wake_word(&file, true).unwrap();
+        assert!(parse_config(dir.clone(), std::fs::read_to_string(&file).ok().as_deref(), env_of(&[])).wake_word);
+        std::fs::write(&file, "{ not json").unwrap();
+        assert_eq!(save_wake_word(&file, false), Err(INVALID_CONFIG.to_string()));
     }
 
     fn scratch(name: &str) -> PathBuf {
