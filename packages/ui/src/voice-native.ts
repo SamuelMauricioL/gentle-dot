@@ -52,6 +52,14 @@ export interface NativeVoiceHandlers {
 	started?: () => void;
 	/** The transcript of a note the wake word ended by itself (S30.7). */
 	transcript?: (text: string) => void;
+	/** The backend's own truth about voice input: the panel mirrors it instead of keeping its own. */
+	state?: (state: VoiceState) => void;
+}
+
+/** What `voice://state` carries: the wake word's switch and what the capture is doing. */
+export interface VoiceState {
+	wake?: { enabled?: unknown; available?: unknown; reason?: unknown; phrase?: unknown };
+	capture?: { phase?: unknown; device?: unknown };
 }
 
 /** Listens to the recognizer's events; resolves with a function that stops listening. */
@@ -74,11 +82,18 @@ export async function onNativeVoice(handlers: NativeVoiceHandlers): Promise<() =
 		listen<{ text?: unknown }>("voice://transcript", (event) => {
 			if (typeof event.payload?.text === "string") handlers.transcript?.(event.payload.text);
 		}),
+		listen<VoiceState>("voice://state", (event) => handlers.state?.(event.payload ?? {})),
 	]);
 	return () => {
 		for (const stop of stops) stop();
 	};
 }
+
+/**
+ * The event the app pushes the whole list on whenever the Mac's devices change (S1, S2): the
+ * panel's microphone picker follows it instead of the snapshot it read when it opened.
+ */
+export const VOICE_DEVICES_EVENT = "voice://devices";
 
 /**
  * The input devices the app offers and the one chosen (S1, S4): the stored identity is the device
@@ -97,9 +112,13 @@ export interface VoiceInputOptions {
 
 /** The devices and the stored choice; a malformed answer reads as no devices yet and the system default. */
 export async function loadVoiceInputOptions(): Promise<VoiceInputOptions> {
-	const answer = await invoke<{ devices?: unknown; chosen?: unknown; default?: unknown } | undefined>(
-		"voice_input_options",
-	);
+	return optionsOf(await invoke<Payload | undefined>("voice_input_options"));
+}
+
+type Payload = { devices?: unknown; chosen?: unknown; default?: unknown };
+
+/** The reply, or the payload the app pushes, read one way: the two are the same shape (S1). */
+function optionsOf(answer: Payload | undefined | null): VoiceInputOptions {
 	const list: unknown[] = Array.isArray(answer?.devices) ? answer.devices : [];
 	const devices: VoiceInputDevice[] = [];
 	for (const entry of list) {
@@ -108,6 +127,15 @@ export async function loadVoiceInputOptions(): Promise<VoiceInputOptions> {
 		devices.push({ uid: device.uid, name: typeof device.name === "string" ? device.name : "" });
 	}
 	return { devices, chosen: deviceId(answer?.chosen), default: deviceId(answer?.default) };
+}
+
+/**
+ * The whole list the app pushes whenever the Mac's devices change (S1, S2): a headset connected,
+ * paired or unplugged re-renders the picker without anything being restarted.
+ */
+export async function onVoiceDevices(handler: (options: VoiceInputOptions) => void): Promise<() => void> {
+	const { listen } = await tauriEvents();
+	return listen<Payload>(VOICE_DEVICES_EVENT, (event) => handler(optionsOf(event.payload)));
 }
 
 /** A device UID the app gave, or `null` (the system default) when it gave none. */

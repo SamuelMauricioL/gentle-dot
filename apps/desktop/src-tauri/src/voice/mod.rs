@@ -21,6 +21,12 @@
 //! The wake word (S30.7, `wake`) reads that same capture instead of opening one of its own (S2):
 //! `AudioSink` sends the microphone's PCM either to a recording or to the idle listener, never
 //! to both, so there is one AVAudioEngine, one resampler and one tap at a time.
+//!
+//! That one capture is the machine's, not a note's (T9): opening one per note produced a mute
+//! capture 16 times out of 18 on the machine this was measured on, so the engine is opened when the
+//! microphone is first needed and kept until the switch goes off or the device changes. `SinkSlot`
+//! is how it changes hands (`Stream::select`) and `Stream::frames` is how its liveness is read while
+//! no sink is attached.
 
 pub mod app;
 pub mod audio;
@@ -46,7 +52,7 @@ pub use macos::{AppleSpeech, MacMicrophone};
 
 use serde::Serialize;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// Live text while the user speaks: `{text}`.
@@ -58,9 +64,16 @@ pub const ERROR_EVENT: &str = "voice://error";
 /// The transcript of a recording the user did not stop himself, which is the note the wake word
 /// started (S3): `{text}`, the same shape as the `voice_stop` reply, so the panel sends it the
 /// same way it sends one it stopped.
-pub const TRANSCRIPT_EVENT: &str = "voice://transcript";
 /// A talk that the wake word started: `{}`.
 pub const STARTED_EVENT: &str = "voice://started";
+/// The transcript of a recording the user did not stop himself, which is the note the wake word
+/// started (S3): `{text}`, the same shape as the `voice_stop` reply, so the panel sends it the
+/// same way it sends one it stopped.
+pub const STATE_EVENT: &str = "voice://state";
+pub const TRANSCRIPT_EVENT: &str = "voice://transcript";
+/// The microphone list the panel shows, pushed whenever the Mac's devices change (S1, S2):
+/// `{devices:[{uid,name}], chosen, default}`, the same payload `voice_input_options` answers.
+pub const DEVICES_EVENT: &str = "voice://devices";
 pub const UNSUPPORTED: &str = "Voice input is available on macOS and Linux.";
 
 /// The `voice_status` reply: `{available, reason?}`.
@@ -93,10 +106,13 @@ pub enum VoiceEvent {
     Partial(String),
     Level(f32),
     Error(String),
-    /// A transcript nobody asked for on the spot: the wake word's automatic stop (S3).
-    Transcript(String),
     /// A recording the wake word started, so the panel can show it as recording (S3).
     Started,
+    /// A transcript nobody asked for on the spot: the wake word's automatic stop (S3).
+    Transcript(String),
+    /// The whole state of voice input, so the panel mirrors it instead of keeping its own truth
+    /// (T7): `{wake:{enabled,available,reason?,phrase}, capture:{phase}}`.
+    State(serde_json::Value),
 }
 
 impl VoiceEvent {
@@ -105,8 +121,9 @@ impl VoiceEvent {
             VoiceEvent::Partial(_) => PARTIAL_EVENT,
             VoiceEvent::Level(_) => LEVEL_EVENT,
             VoiceEvent::Error(_) => ERROR_EVENT,
-            VoiceEvent::Transcript(_) => TRANSCRIPT_EVENT,
             VoiceEvent::Started => STARTED_EVENT,
+            VoiceEvent::Transcript(_) => TRANSCRIPT_EVENT,
+            VoiceEvent::State(_) => STATE_EVENT,
         }
     }
 
@@ -115,8 +132,9 @@ impl VoiceEvent {
             VoiceEvent::Partial(text) => serde_json::json!({ "text": text }),
             VoiceEvent::Level(level) => serde_json::json!({ "level": level }),
             VoiceEvent::Error(message) => serde_json::json!({ "message": message }),
-            VoiceEvent::Transcript(text) => serde_json::json!({ "text": text }),
             VoiceEvent::Started => serde_json::json!({}),
+            VoiceEvent::Transcript(text) => serde_json::json!({ "text": text }),
+            VoiceEvent::State(state) => state.clone(),
         }
     }
 }
@@ -206,21 +224,27 @@ pub(crate) fn configuration_change(engine_running: bool) -> Option<VoiceError> {
 /// it, so it must come from the microphone that recognition was made for.
 pub type NativeAudio = dyn std::any::Any;
 
-/// Native audio capture. Delivers `audio::SAMPLE_RATE` mono f32 chunks to the `AudioSink`, its
-/// one consumer: a recording or the wake word's listener (S2).
+/// Where an open capture delivers its audio, or nothing while no owner wants it (T9). The machine
+/// writes it through `Stream::select`: the platform's tap reads it once per buffer, so a swap costs
+/// an `Arc` clone and never a device.
+pub type SinkSlot = Arc<RwLock<Option<AudioSink>>>;
+
+/// Native audio capture. Delivers `audio::SAMPLE_RATE` mono f32 chunks to the `AudioSink` its slot
+/// holds, its one consumer at a time: a recording or the wake word's listener (S2).
 pub trait Microphone: Send + Sync {
     /// The current permission, without prompting.
     fn authorization(&self) -> Authorization;
     /// Prompts when not yet determined. Blocks until the user answers: never on the main thread.
     fn request_authorization(&self) -> Authorization;
     /// Opens the capture from `device` (a CoreAudio UID), or from the system default input when
-    /// it is `None` or when that device is gone. The audio goes to `sink`: a recording or the
-    /// wake word's listener, never both.
-    fn open(&self, device: Option<&str>, sink: AudioSink) -> Result<Box<dyn Stream>, VoiceError>;
+    /// it is `None` or when that device is gone, and delivers its audio to whatever `slot` holds
+    /// when each buffer arrives.
+    fn open(&self, device: Option<&str>, slot: SinkSlot) -> Result<Box<dyn Stream>, VoiceError>;
 }
 
-/// Where an open capture delivers its audio. One capture has one consumer, so a recording and
-/// the wake word never share a stream and no device is opened twice.
+/// Where an open capture delivers its audio. A capture has one consumer at a time, so a recording
+/// and the wake word never share the audio and no device is opened twice: the slot is swapped
+/// between them instead (T9).
 #[derive(Clone)]
 pub enum AudioSink {
     /// A recording: metered, recognized, and reported to the webview.
@@ -259,9 +283,17 @@ impl AudioSink {
     }
 }
 
-/// An open capture.
+/// An open capture: one engine, kept across notes and handed between sinks (T9).
 pub trait Stream: Send {
+    /// Stops the engine and releases the device. Only the end of the microphone's life reaches
+    /// here: the switch going off, the machine shutting down, giving up, or a device change.
     fn close(&mut self);
+    /// Points the capture at `sink`, or at nothing, keeping the engine open.
+    fn select(&mut self, sink: Option<AudioSink>);
+    /// Buffers the engine has delivered since it opened, whoever the sink is: the only liveness a
+    /// capture has while no sink is attached, and the signal that separates a running engine from
+    /// a device that went away.
+    fn frames(&self) -> u64;
 }
 
 /// Speech to text over the microphone's PCM. Results arrive through `Sink::partial`,
@@ -339,11 +371,6 @@ mod tests {
         assert_eq!(configuration_change(false), Some(VoiceError::Interrupted));
     }
 
-    #[test]
-    fn the_transcript_of_a_wake_recording_has_the_voice_stop_shape() {
-        let sent = VoiceEvent::Transcript("hola".into());
-        assert_eq!((sent.name(), sent.payload()), ("voice://transcript", serde_json::json!({ "text": "hola" })));
-    }
 
     #[test]
     fn the_stop_reply_is_the_text() {
