@@ -61,7 +61,10 @@ export class PaneActivity {
  */
 export function notificationText(pane: HerdrPane, elapsedMs: number): string {
 	// Under a minute the seconds are the honest number; a rounded "1 min" would read as a guess.
-	const duration = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1_000))} s` : `${Math.round(elapsedMs / 60_000)} min`;
+	const duration =
+		elapsedMs < 60_000
+			? `${Math.max(1, Math.round(elapsedMs / 1_000))} s`
+			: `${Math.round(elapsedMs / 60_000)} min`;
 	const title = pane.title ? ` ("${pane.title}")` : "";
 	return (
 		`[gentle-dot] Pane ${pane.paneId}${title} ran ${pane.agent} for ${duration} and finished. ` +
@@ -104,10 +107,10 @@ const REQUEST_TIMEOUT_MS = 10_000;
  */
 export class HerdrWatch {
 	private readonly activity: PaneActivity;
-	private readonly pending = new Map<
-		string,
-		{ resolve: (result: unknown) => void; timer: ReturnType<typeof setTimeout> }
-	>();
+	/** Requests live on their own short-lived connection, so they are tracked apart. */
+	private readonly transient = new Set<(result: unknown) => void>();
+	/** One extra connection per pane that appeared after the single subscribe. */
+	private readonly carriers = new Set<HerdrSocket>();
 	private readonly options: HerdrWatchOptions;
 	private readonly decoder = new StringDecoder("utf8");
 	private socket: HerdrSocket | undefined;
@@ -139,6 +142,8 @@ export class HerdrWatch {
 		this.retry = undefined;
 		this.abandon(this.socket);
 		this.socket = undefined;
+		for (const carrier of this.carriers) carrier.destroy();
+		this.carriers.clear();
 		this.subscribed = new Set();
 	}
 
@@ -164,32 +169,60 @@ export class HerdrWatch {
 		this.retries = 0;
 		this.subscribed = new Set();
 		this.say("connected");
-		// herdr subscribes per pane, so a pane opened later announces itself here.
-		void this.request(socket, "events.subscribe", { subscriptions: [{ type: "pane.agent_detected" }] });
-		void this.enumerate(socket);
+		void this.arm(socket);
 	}
 
-	/** Subscribes to the panes herdr already lists, and counts a run already under way from now. */
-	private async enumerate(socket: HerdrSocket): Promise<void> {
-		const listed = await this.request(socket, "agent.list", {});
+	/**
+	 * One connection carries exactly one `events.subscribe`: herdr closes the socket on the second
+	 * request, whichever it is (proved against the live server). So every pane it already lists goes
+	 * in that single array, and a pane that appears later gets its own connection below.
+	 */
+	private async arm(socket: HerdrSocket): Promise<void> {
+		const listed = await this.ask("agent.list", {});
 		if (socket !== this.socket) return;
 		const now = this.options.now?.() ?? Date.now();
-		const panes = listedPanes(listed);
+		const panes = listedPanes(listed).filter((pane) => pane.paneId !== this.options.ownPaneId);
 		this.say(`herdr lists ${panes.length} pane(s)`);
+		for (const pane of panes) this.activity.observe(pane.paneId, pane.status, now);
+		const subscriptions: Record<string, unknown>[] = [{ type: "pane.agent_detected" }];
 		for (const pane of panes) {
-			this.subscribePane(socket, pane.paneId);
-			this.activity.observe(pane.paneId, pane.status, now);
+			this.subscribed.add(pane.paneId);
+			subscriptions.push({ type: "pane.agent_status_changed", pane_id: pane.paneId });
 		}
+		this.say(`subscribed to ${[...this.subscribed].join(", ")}`);
+		socket.write(
+			`${JSON.stringify({
+				id: `gentle-dot:${++this.nextId}`,
+				method: "events.subscribe",
+				params: { subscriptions },
+			})}\n`,
+		);
 	}
 
-	private subscribePane(socket: HerdrSocket, paneId: string): void {
+	/** A pane seen after the first subscribe needs its own connection: one request per socket. */
+	private subscribePane(paneId: string): void {
 		// The daemon's own pane is never news to itself, so there is nothing to subscribe to.
-		if (socket !== this.socket || paneId === this.options.ownPaneId || this.subscribed.has(paneId)) return;
+		if (this.stopped || paneId === this.options.ownPaneId || this.subscribed.has(paneId)) return;
+		const connect = this.options.connect ?? ((path: string): HerdrSocket => createConnection(path));
+		let carrier: HerdrSocket;
+		try {
+			carrier = connect(this.options.socketPath);
+		} catch {
+			return;
+		}
 		this.subscribed.add(paneId);
-		this.say(`subscribed to ${paneId}`);
-		void this.request(socket, "events.subscribe", {
-			subscriptions: [{ type: "pane.agent_status_changed", pane_id: paneId }],
-		});
+		this.carriers.add(carrier);
+		this.say(`subscribed to ${paneId} on its own connection`);
+		carrier.on("close", () => this.carriers.delete(carrier));
+		carrier.on("error", () => this.carriers.delete(carrier));
+		carrier.on("data", () => {});
+		carrier.write(
+			`${JSON.stringify({
+				id: `gentle-dot:${++this.nextId}`,
+				method: "events.subscribe",
+				params: { subscriptions: [{ type: "pane.agent_status_changed", pane_id: paneId }] },
+			})}\n`,
+		);
 	}
 
 	private onFailure(socket: HerdrSocket, error: unknown): void {
@@ -210,11 +243,7 @@ export class HerdrWatch {
 
 	/** Drops a connection's socket and every request still waiting on it. */
 	private abandon(socket: HerdrSocket | undefined): void {
-		for (const [id, pending] of this.pending) {
-			clearTimeout(pending.timer);
-			pending.resolve(undefined);
-			this.pending.delete(id);
-		}
+		for (const finish of [...this.transient]) finish(undefined);
 		socket?.destroy();
 	}
 
@@ -229,16 +258,46 @@ export class HerdrWatch {
 		this.retry.unref?.();
 	}
 
-	private request(socket: HerdrSocket, method: string, params: unknown): Promise<unknown> {
-		if (socket !== this.socket) return Promise.resolve(undefined);
+	/** One request on its own connection, read once and closed, the way herdr tolerates it. */
+	private ask(method: string, params: unknown): Promise<unknown> {
+		if (this.stopped) return Promise.resolve(undefined);
+		const connect = this.options.connect ?? ((path: string): HerdrSocket => createConnection(path));
+		let socket: HerdrSocket;
+		try {
+			socket = connect(this.options.socketPath);
+		} catch {
+			return Promise.resolve(undefined);
+		}
 		const id = `gentle-dot:${++this.nextId}`;
 		return new Promise((resolve) => {
-			const timer = setTimeout(() => {
-				this.pending.delete(id);
-				resolve(undefined);
-			}, REQUEST_TIMEOUT_MS);
+			const decoder = new StringDecoder("utf8");
+			let buffer = "";
+			let done = false;
+			const finish = (result: unknown) => {
+				if (done) return;
+				done = true;
+				this.transient.delete(finish);
+				clearTimeout(timer);
+				socket.destroy();
+				resolve(result);
+			};
+			const timer = setTimeout(() => finish(undefined), REQUEST_TIMEOUT_MS);
 			timer.unref?.();
-			this.pending.set(id, { resolve, timer });
+			this.transient.add(finish);
+			socket.on("data", (chunk) => {
+				buffer += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+				for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+					const line = buffer.slice(0, index);
+					buffer = buffer.slice(index + 1);
+					try {
+						const record = JSON.parse(line) as { id?: unknown; result?: unknown };
+						if (record.id === id) finish(record.result);
+					} catch {}
+				}
+			});
+			socket.on("error", () => finish(undefined));
+			socket.on("close", () => finish(undefined));
+			// Written before the connection is up: node queues it and sends it on connect.
 			socket.write(`${JSON.stringify({ id, method, params })}\n`);
 		});
 	}
@@ -259,22 +318,14 @@ export class HerdrWatch {
 		} catch {
 			return;
 		}
-		const id = typeof record.id === "string" ? record.id : undefined;
-		const pending = id ? this.pending.get(id) : undefined;
-		if (id && pending) {
-			this.pending.delete(id);
-			clearTimeout(pending.timer);
-			pending.resolve(record.result);
-			return;
-		}
 		// herdr asks with dotted subscription types and answers with underscored event kinds.
 		if (record.event === "pane_agent_detected") this.onDetected(socket, record.data);
 		else if (record.event === "pane_agent_status_changed") this.onStatus(socket, record.data);
 	}
 
-	private onDetected(socket: HerdrSocket, data: unknown): void {
+	private onDetected(_socket: HerdrSocket, data: unknown): void {
 		const paneId = (data as { pane_id?: unknown } | null)?.pane_id;
-		if (typeof paneId === "string") this.subscribePane(socket, paneId);
+		if (typeof paneId === "string") this.subscribePane(paneId);
 	}
 
 	private onStatus(socket: HerdrSocket, data: unknown): void {
@@ -283,7 +334,7 @@ export class HerdrWatch {
 		if (typeof paneId !== "string" || typeof status !== "string") return;
 		if (paneId === this.options.ownPaneId) return;
 		// A pane first seen through a status event is subscribed before it can go quiet on us.
-		this.subscribePane(socket, paneId);
+		this.subscribePane(paneId);
 		const elapsed = this.activity.observe(paneId, status, this.options.now?.() ?? Date.now());
 		this.say(`${paneId} ${status}${elapsed === undefined ? "" : ` after ${Math.round(elapsed / 1000)} s`}`);
 		if (elapsed === undefined) return;
@@ -291,7 +342,7 @@ export class HerdrWatch {
 	}
 
 	private async report(socket: HerdrSocket, paneId: string, elapsedMs: number): Promise<void> {
-		const listed = (await this.request(socket, "agent.list", {})) as { agents?: unknown } | undefined;
+		const listed = (await this.ask("agent.list", {})) as { agents?: unknown } | undefined;
 		const agents = Array.isArray(listed?.agents) ? listed.agents : [];
 		const pane = agents.map(toPane).find((candidate) => candidate?.paneId === paneId);
 		// A pane whose agent leaves no readable session file would only produce a guess.

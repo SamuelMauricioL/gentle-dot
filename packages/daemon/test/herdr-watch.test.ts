@@ -108,6 +108,7 @@ describe("notificationText", () => {
 /** A socket the test drives by hand: herdr's side without herdr. */
 class FakeSocket {
 	readonly written: string[] = [];
+	destroyed = false;
 	private readonly handlers = new Map<string, ((payload?: unknown) => void)[]>();
 	private readonly responder: (request: Request) => unknown;
 
@@ -131,6 +132,7 @@ class FakeSocket {
 	}
 
 	destroy(): void {
+		this.destroyed = true;
 		this.emit("close");
 	}
 
@@ -172,14 +174,11 @@ function paneEntry(overrides: Record<string, unknown> = {}) {
 }
 
 function harness(
-	options: {
-		ownPaneId?: string;
-		minRunMs?: number;
-		panes?: unknown[];
-		notify?: (text: string) => void;
-	} = {},
+	options: { ownPaneId?: string; minRunMs?: number; panes?: unknown[]; notify?: (text: string) => void } = {},
 ) {
 	const sockets: FakeSocket[] = [];
+	/** The connection the watcher opened to subscribe on; requests get their own. */
+	let carrier: FakeSocket | undefined;
 	const lines: string[] = [];
 	let clock = 0;
 	const notify = vi.fn(options.notify);
@@ -196,6 +195,7 @@ function harness(
 				request.method === "agent.list" ? { type: "agent_list", agents: state.panes } : {},
 			);
 			sockets.push(socket);
+			if (!carrier || carrier.destroyed) carrier = socket;
 			return socket;
 		},
 	});
@@ -204,11 +204,12 @@ function harness(
 		notify,
 		lines,
 		state,
-		socket: () => {
-			const last = sockets[sockets.length - 1];
-			if (!last) throw new Error("the watcher never connected");
-			return last;
+		/** The connection that carries the subscription: herdr closes it on any request. */
+		sub: () => {
+			if (!carrier) throw new Error("the watcher never connected");
+			return carrier;
 		},
+		all: () => sockets.flatMap((socket) => socket.requests),
 		sockets,
 		advance: (ms: number) => {
 			clock += ms;
@@ -223,104 +224,105 @@ async function settle(): Promise<void> {
 
 describe("HerdrWatch", () => {
 	it("subscribes to the panes herdr lists, because a subscription is per pane", async () => {
-		const { watch, socket } = harness();
+		const { watch, sub } = harness();
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		expect(socket().subscriptions).toContainEqual({ type: "pane.agent_detected" });
-		expect(socket().subscriptions).toContainEqual({ type: "pane.agent_status_changed", pane_id: PANE });
+		expect(sub().subscriptions).toContainEqual({ type: "pane.agent_detected" });
+		expect(sub().subscriptions).toContainEqual({ type: "pane.agent_status_changed", pane_id: PANE });
 		watch.stop();
 	});
 
 	it("subscribes to a pane that appears after it connected", async () => {
-		const { watch, socket } = harness();
+		const { watch, sub, sockets } = harness();
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		socket().send({ event: "pane_agent_detected", data: { pane_id: "w8:p1" } });
+		sub().send({ event: "pane_agent_detected", data: { pane_id: "w8:p1" } });
 		await settle();
-		expect(socket().subscriptions).toContainEqual({ type: "pane.agent_status_changed", pane_id: "w8:p1" });
+		const subscriptions = sockets.flatMap((socket) => socket.subscriptions);
+		expect(subscriptions).toContainEqual({ type: "pane.agent_status_changed", pane_id: "w8:p1" });
 		watch.stop();
 	});
 
 	it("never reports the daemon's own pane, and never subscribes to it", async () => {
-		const { watch, socket, notify, advance } = harness({ ownPaneId: PANE });
+		const { watch, sub, notify, advance } = harness({ ownPaneId: PANE });
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
 		advance(5 * MINUTE);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
 		await settle();
 		expect(notify).not.toHaveBeenCalled();
-		expect(socket().subscriptions).not.toContainEqual({ type: "pane.agent_status_changed", pane_id: PANE });
+		expect(sub().subscriptions).not.toContainEqual({ type: "pane.agent_status_changed", pane_id: PANE });
 		watch.stop();
 	});
 
 	it("reports a long run with the session file herdr gives for that pane", async () => {
-		const { watch, socket, notify, advance } = harness();
+		const { watch, sub, notify, advance } = harness();
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
 		advance(5 * MINUTE);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
 		await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
 		expect(notify.mock.calls[0]?.[0]).toContain(SESSION_FILE);
 		watch.stop();
 	});
 
 	it("reports a twenty-second run with its seconds, because the default floor is zero", async () => {
-		const { watch, socket, notify, advance } = harness();
+		const { watch, sub, notify, advance } = harness();
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
 		advance(20_000);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
 		await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
 		expect(notify.mock.calls[0]?.[0]).toContain("20 s");
 		watch.stop();
 	});
 
 	it("reports a run that was already under way when it connected", async () => {
-		const { watch, socket, notify, advance } = harness({ panes: [paneEntry({ agent_status: "working" })] });
+		const { watch, sub, notify, advance } = harness({ panes: [paneEntry({ agent_status: "working" })] });
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
 		advance(5 * MINUTE);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
 		await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
 		watch.stop();
 	});
 
 	it("says nothing about a pane whose agent has no session file to read", async () => {
-		const { watch, socket, notify, advance } = harness({
+		const { watch, sub, notify, advance } = harness({
 			panes: [paneEntry({ agent: "claude", agent_session: null })],
 		});
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
 		advance(5 * MINUTE);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
 		await settle();
 		expect(notify).not.toHaveBeenCalled();
 		watch.stop();
 	});
 
 	it("asks herdr nothing more when the run was too short for the floor it was given", async () => {
-		const { watch, socket, notify, advance } = harness({ minRunMs: MINUTE });
+		const { watch, sub, notify, advance, all } = harness({ minRunMs: MINUTE });
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		const listed = socket().requests.filter((request) => request.method === "agent.list").length;
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		const listed = all().filter((request) => request.method === "agent.list").length;
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
 		advance(20_000);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
 		await settle();
 		expect(notify).not.toHaveBeenCalled();
-		expect(socket().requests.filter((request) => request.method === "agent.list")).toHaveLength(listed);
+		expect(all().filter((request) => request.method === "agent.list")).toHaveLength(listed);
 		watch.stop();
 	});
 
@@ -346,13 +348,13 @@ describe("HerdrWatch", () => {
 	});
 
 	it("says in the log what it saw and what it injected, so a missing notice can be explained", async () => {
-		const { watch, socket, advance, lines } = harness();
+		const { watch, sub, advance, lines } = harness();
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
 		advance(5 * MINUTE);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
 		await vi.waitFor(() => expect(lines).toContain(`injected the notice for ${PANE}`));
 		expect(lines).toContain(`subscribed to ${PANE}`);
 		expect(lines).toContain(`${PANE} idle after 300 s`);
@@ -360,33 +362,31 @@ describe("HerdrWatch", () => {
 	});
 
 	it("names a failed injection instead of losing it silently", async () => {
-		const { watch, socket, advance, lines } = harness({
+		const { watch, sub, advance, lines } = harness({
 			notify: () => {
 				throw new Error("session not up");
 			},
 		});
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
 		advance(MINUTE);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
-		await vi.waitFor(() =>
-			expect(lines).toContain(`injection failed for ${PANE}: session not up`),
-		);
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		await vi.waitFor(() => expect(lines).toContain(`injection failed for ${PANE}: session not up`));
 		watch.stop();
 	});
 
 	it("says when a finished pane has no Pi session file to read", async () => {
-		const { watch, socket, advance, lines } = harness({
+		const { watch, sub, advance, lines } = harness({
 			panes: [paneEntry({ agent: "claude", agent_session: null })],
 		});
 		watch.start();
-		socket().emit("connect");
+		sub().emit("connect");
 		await settle();
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
 		advance(MINUTE);
-		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		sub().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
 		await vi.waitFor(() =>
 			expect(lines).toContain(`${PANE} finished but has no Pi session file; nothing to read`),
 		);
@@ -421,14 +421,14 @@ describe("HerdrWatch", () => {
 
 	it("reconnects and resubscribes after the connection drops", async () => {
 		vi.useFakeTimers();
-		const { watch, socket, sockets } = harness();
+		const { watch, sub, sockets } = harness();
 		watch.start();
-		socket().emit("connect");
-		socket().emit("error", Object.assign(new Error("reset"), { code: "ECONNRESET" }));
+		sub().emit("connect");
+		const first = sub();
+		first.emit("error", Object.assign(new Error("reset"), { code: "ECONNRESET" }));
 		await vi.advanceTimersByTimeAsync(1_000);
-		expect(sockets).toHaveLength(2);
-		const second = sockets[1];
-		if (!second) throw new Error("the watcher did not reconnect");
+		const second = sub();
+		if (second === first) throw new Error("the watcher did not reconnect");
 		second.emit("connect");
 		await settle();
 		expect(second.subscriptions).toContainEqual({ type: "pane.agent_status_changed", pane_id: PANE });
