@@ -171,10 +171,18 @@ function paneEntry(overrides: Record<string, unknown> = {}) {
 	};
 }
 
-function harness(options: { ownPaneId?: string; minRunMs?: number; panes?: unknown[] } = {}) {
+function harness(
+	options: {
+		ownPaneId?: string;
+		minRunMs?: number;
+		panes?: unknown[];
+		notify?: (text: string) => void;
+	} = {},
+) {
 	const sockets: FakeSocket[] = [];
+	const lines: string[] = [];
 	let clock = 0;
-	const notify = vi.fn();
+	const notify = vi.fn(options.notify);
 	const state = { panes: options.panes ?? [paneEntry()] };
 	const watch = new HerdrWatch({
 		socketPath: "/tmp/herdr.sock",
@@ -182,6 +190,7 @@ function harness(options: { ownPaneId?: string; minRunMs?: number; panes?: unkno
 		minRunMs: options.minRunMs ?? MIN_RUN_MS,
 		now: () => clock,
 		notify,
+		log: (line: string) => lines.push(line),
 		connect: () => {
 			const socket = new FakeSocket((request) =>
 				request.method === "agent.list" ? { type: "agent_list", agents: state.panes } : {},
@@ -193,6 +202,7 @@ function harness(options: { ownPaneId?: string; minRunMs?: number; panes?: unkno
 	return {
 		watch,
 		notify,
+		lines,
 		state,
 		socket: () => {
 			const last = sockets[sockets.length - 1];
@@ -333,6 +343,80 @@ describe("HerdrWatch", () => {
 		expect(connects).toHaveLength(1);
 		watch.stop();
 		vi.useRealTimers();
+	});
+
+	it("says in the log what it saw and what it injected, so a missing notice can be explained", async () => {
+		const { watch, socket, advance, lines } = harness();
+		watch.start();
+		socket().emit("connect");
+		await settle();
+		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		advance(5 * MINUTE);
+		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		await vi.waitFor(() => expect(lines).toContain(`injected the notice for ${PANE}`));
+		expect(lines).toContain(`subscribed to ${PANE}`);
+		expect(lines).toContain(`${PANE} idle after 300 s`);
+		watch.stop();
+	});
+
+	it("names a failed injection instead of losing it silently", async () => {
+		const { watch, socket, advance, lines } = harness({
+			notify: () => {
+				throw new Error("session not up");
+			},
+		});
+		watch.start();
+		socket().emit("connect");
+		await settle();
+		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		advance(MINUTE);
+		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		await vi.waitFor(() =>
+			expect(lines).toContain(`injection failed for ${PANE}: session not up`),
+		);
+		watch.stop();
+	});
+
+	it("says when a finished pane has no Pi session file to read", async () => {
+		const { watch, socket, advance, lines } = harness({
+			panes: [paneEntry({ agent: "claude", agent_session: null })],
+		});
+		watch.start();
+		socket().emit("connect");
+		await settle();
+		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		advance(MINUTE);
+		socket().send({ event: "pane_agent_status_changed", data: { pane_id: PANE, agent_status: "idle" } });
+		await vi.waitFor(() =>
+			expect(lines).toContain(`${PANE} finished but has no Pi session file; nothing to read`),
+		);
+		watch.stop();
+	});
+
+	it("says why it stays off when there is no socket", async () => {
+		const lines: string[] = [];
+		const watch = new HerdrWatch({
+			socketPath: "/tmp/missing.sock",
+			notify: vi.fn(),
+			log: (line) => lines.push(line),
+			connect: () => new FakeSocket(),
+		});
+		const connects: FakeSocket[] = [];
+		const watchWithSocket = new HerdrWatch({
+			socketPath: "/tmp/missing.sock",
+			notify: vi.fn(),
+			log: (line) => lines.push(line),
+			connect: () => {
+				const socket = new FakeSocket();
+				connects.push(socket);
+				return socket;
+			},
+		});
+		watchWithSocket.start();
+		connects[0]?.emit("error", Object.assign(new Error("nope"), { code: "ENOENT" }));
+		expect(lines).toContain("no socket at /tmp/missing.sock; the watcher is off");
+		watch.stop();
+		watchWithSocket.stop();
 	});
 
 	it("reconnects and resubscribes after the connection drops", async () => {

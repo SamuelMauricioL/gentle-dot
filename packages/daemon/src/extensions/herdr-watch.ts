@@ -83,6 +83,8 @@ export interface HerdrWatchOptions {
 	notify: (text: string) => void;
 	/** The pane the daemon itself runs in, when it runs inside herdr: never reported back to it. */
 	ownPaneId?: string;
+	/** One line per decision, for the daemon log; the extension is invisible without it. */
+	log?: (line: string) => void;
 	minRunMs?: number;
 	now?: () => number;
 	connect?: (path: string) => HerdrSocket;
@@ -123,7 +125,12 @@ export class HerdrWatch {
 
 	start(): void {
 		if (this.stopped) return;
+		this.say(`watching ${this.options.socketPath}`);
 		this.open();
+	}
+
+	private say(line: string): void {
+		this.options.log?.(line);
 	}
 
 	stop(): void {
@@ -156,6 +163,7 @@ export class HerdrWatch {
 		if (socket !== this.socket) return;
 		this.retries = 0;
 		this.subscribed = new Set();
+		this.say("connected");
 		// herdr subscribes per pane, so a pane opened later announces itself here.
 		void this.request(socket, "events.subscribe", { subscriptions: [{ type: "pane.agent_detected" }] });
 		void this.enumerate(socket);
@@ -166,7 +174,9 @@ export class HerdrWatch {
 		const listed = await this.request(socket, "agent.list", {});
 		if (socket !== this.socket) return;
 		const now = this.options.now?.() ?? Date.now();
-		for (const pane of listedPanes(listed)) {
+		const panes = listedPanes(listed);
+		this.say(`herdr lists ${panes.length} pane(s)`);
+		for (const pane of panes) {
 			this.subscribePane(socket, pane.paneId);
 			this.activity.observe(pane.paneId, pane.status, now);
 		}
@@ -176,6 +186,7 @@ export class HerdrWatch {
 		// The daemon's own pane is never news to itself, so there is nothing to subscribe to.
 		if (socket !== this.socket || paneId === this.options.ownPaneId || this.subscribed.has(paneId)) return;
 		this.subscribed.add(paneId);
+		this.say(`subscribed to ${paneId}`);
 		void this.request(socket, "events.subscribe", {
 			subscriptions: [{ type: "pane.agent_status_changed", pane_id: paneId }],
 		});
@@ -187,10 +198,13 @@ export class HerdrWatch {
 		this.abandon(socket);
 		if (this.stopped) return;
 		// No socket on disk means herdr is not installed or not running: nothing to wait for.
-		if ((error as { code?: unknown } | undefined)?.code === "ENOENT") {
+		const code = (error as { code?: unknown } | undefined)?.code;
+		if (code === "ENOENT") {
+			this.say(`no socket at ${this.options.socketPath}; the watcher is off`);
 			this.stopped = true;
 			return;
 		}
+		this.say(`socket error (${String(code ?? "closed")}); retrying`);
 		this.scheduleRetry();
 	}
 
@@ -271,6 +285,7 @@ export class HerdrWatch {
 		// A pane first seen through a status event is subscribed before it can go quiet on us.
 		this.subscribePane(socket, paneId);
 		const elapsed = this.activity.observe(paneId, status, this.options.now?.() ?? Date.now());
+		this.say(`${paneId} ${status}${elapsed === undefined ? "" : ` after ${Math.round(elapsed / 1000)} s`}`);
 		if (elapsed === undefined) return;
 		void this.report(socket, paneId, elapsed);
 	}
@@ -280,8 +295,17 @@ export class HerdrWatch {
 		const agents = Array.isArray(listed?.agents) ? listed.agents : [];
 		const pane = agents.map(toPane).find((candidate) => candidate?.paneId === paneId);
 		// A pane whose agent leaves no readable session file would only produce a guess.
-		if (!pane) return;
-		this.options.notify(notificationText(pane, elapsedMs));
+		if (!pane) {
+			this.say(`${paneId} finished but has no Pi session file; nothing to read`);
+			return;
+		}
+		try {
+			this.options.notify(notificationText(pane, elapsedMs));
+			this.say(`injected the notice for ${paneId}`);
+		} catch (error) {
+			// The session may not be up yet; the log is the only witness of a lost notice.
+			this.say(`injection failed for ${paneId}: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 }
 
@@ -334,13 +358,15 @@ export default function herdrWatch(pi: ExtensionAPI): void {
 	new HerdrWatch({
 		socketPath,
 		...(ownPaneId ? { ownPaneId } : {}),
+		// The daemon reads the engine's stderr, so this is where the watcher becomes visible.
+		log: (line) => {
+			try {
+				process.stderr.write(`[herdr-watch] ${line}\n`);
+			} catch {}
+		},
 		notify: (text) => {
 			// A follow-up, never a steer: another pane's news must not cut into the user's own run.
-			try {
-				pi.sendUserMessage(text, { deliverAs: "followUp" });
-			} catch {
-				// The session is not up yet; a notice this early is not worth queueing.
-			}
+			pi.sendUserMessage(text, { deliverAs: "followUp" });
 		},
 	}).start();
 }
