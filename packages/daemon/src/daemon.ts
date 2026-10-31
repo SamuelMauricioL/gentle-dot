@@ -22,10 +22,12 @@ import {
 	ConnectorManager,
 	type ConnectorOAuthOptions,
 	ConnectorStore,
+	HERDR_WATCH,
 	policyEnv,
 } from "./connectors.ts";
 import { directAccess, type EngineAccess, engineAccess } from "./engine-access.ts";
 import { approvalRequest } from "./extensions/approval-guard.ts";
+import { herdrSocketPath } from "./extensions/herdr-watch.ts";
 import {
 	claimEngineHome,
 	ensureMemoryProject,
@@ -202,6 +204,13 @@ export async function startDaemon(options: DaemonOptions): Promise<DotDaemon> {
 		agentEnv = isolatedAgentEnv(agentEnv, options.dataDir, access);
 		agentEnv.GENTLE_PI_CONFIG_HOME = join(options.dataDir, "gentle-ai");
 	}
+	// herdr: the engine's HOME is isolated, so the socket is located here, once, and passed along.
+	const herdrSocket = herdrSocketPath(agentEnv, process.env.HOME ?? "");
+	if (herdrSocket) {
+		agentEnv.GENTLE_DOT_HERDR_SOCKET = herdrSocket;
+		const ownPane = agentEnv.HERDR_PANE_ID;
+		if (ownPane) agentEnv.GENTLE_DOT_HERDR_PANE_ID = ownPane;
+	}
 	const agentHome = options.agentHome ?? resolveAgentHome(process.env, options.dataDir);
 	const app = earlyWindowsApp ?? openApp();
 	// The approved connectors are read once, here; the engine cannot change them (docs/design.md).
@@ -256,6 +265,7 @@ export async function startDaemon(options: DaemonOptions): Promise<DotDaemon> {
 			...identityArgs(options.dataDir),
 			...folderArgs,
 			...guardArgs,
+			...(herdrSocket ? ["-e", HERDR_WATCH] : []),
 			...(options.agentExtraArgs ?? []),
 		],
 		cwd: options.workspace,
