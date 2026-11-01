@@ -215,7 +215,17 @@ export class HerdrWatch {
 		this.say(`subscribed to ${paneId} on its own connection`);
 		carrier.on("close", () => this.carriers.delete(carrier));
 		carrier.on("error", () => this.carriers.delete(carrier));
-		carrier.on("data", () => {});
+		// The pane that appeared later reports here, so this socket is read like the first one.
+		const decoder = new StringDecoder("utf8");
+		let pending = "";
+		carrier.on("data", (chunk) => {
+			pending += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+			for (let index = pending.indexOf("\n"); index >= 0; index = pending.indexOf("\n")) {
+				const line = pending.slice(0, index);
+				pending = pending.slice(index + 1);
+				if (line.trim()) this.onRecord(carrier, line);
+			}
+		});
 		carrier.write(
 			`${JSON.stringify({
 				id: `gentle-dot:${++this.nextId}`,
@@ -402,11 +412,16 @@ function toPane(entry: unknown): HerdrPane | undefined {
  * engine's `HOME` is isolated, so the default location is never guessed here) and its own pane when
  * it runs inside herdr. Without that env this extension does nothing.
  */
+let running: HerdrWatch | undefined;
+
 export default function herdrWatch(pi: ExtensionAPI): void {
 	const socketPath = process.env.GENTLE_DOT_HERDR_SOCKET;
 	if (!socketPath) return;
+	// The engine builds an extension again when it opens another session: keep exactly one watcher,
+	// or every pane is subscribed twice and every notice is injected twice.
+	running?.stop();
 	const ownPaneId = process.env.GENTLE_DOT_HERDR_PANE_ID;
-	new HerdrWatch({
+	running = new HerdrWatch({
 		socketPath,
 		...(ownPaneId ? { ownPaneId } : {}),
 		// The daemon reads the engine's stderr, so this is where the watcher becomes visible.
@@ -419,7 +434,8 @@ export default function herdrWatch(pi: ExtensionAPI): void {
 			// A follow-up, never a steer: another pane's news must not cut into the user's own run.
 			pi.sendUserMessage(text, { deliverAs: "followUp" });
 		},
-	}).start();
+	});
+	running.start();
 }
 
 /**

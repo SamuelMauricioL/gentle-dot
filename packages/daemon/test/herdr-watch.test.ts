@@ -245,6 +245,26 @@ describe("HerdrWatch", () => {
 		watch.stop();
 	});
 
+	it("hears a pane that appeared later, on the connection opened for it", async () => {
+		const { watch, sub, state, notify, advance, sockets } = harness();
+		watch.start();
+		sub().emit("connect");
+		await settle();
+		sub().send({ event: "pane_agent_detected", data: { pane_id: "w8:p1" } });
+		await settle();
+		state.panes = [paneEntry({ pane_id: "w8:p1" })];
+		const carrier = sockets.find((socket) =>
+			socket.subscriptions.some((entry) => entry.pane_id === "w8:p1"),
+		);
+		if (!carrier) throw new Error("the late pane was never subscribed");
+		carrier.send({ event: "pane_agent_status_changed", data: { pane_id: "w8:p1", agent_status: "working" } });
+		advance(MINUTE);
+		carrier.send({ event: "pane_agent_status_changed", data: { pane_id: "w8:p1", agent_status: "idle" } });
+		await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
+		expect(notify.mock.calls[0]?.[0]).toContain(SESSION_FILE);
+		watch.stop();
+	});
+
 	it("never reports the daemon's own pane, and never subscribes to it", async () => {
 		const { watch, sub, notify, advance } = harness({ ownPaneId: PANE });
 		watch.start();
