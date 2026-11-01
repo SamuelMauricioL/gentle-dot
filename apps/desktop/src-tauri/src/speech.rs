@@ -9,6 +9,8 @@ use std::time::Duration;
 use tauri::State;
 
 const SAY: &str = "/usr/bin/say";
+/// Where every request and failure is recorded while this path is being proven on the machine.
+const LOG: &str = "/tmp/gentle-dot-speak.log";
 const POLL: Duration = Duration::from_millis(80);
 
 /// The `say` process that is speaking, so the next answer (or Stop) replaces it.
@@ -22,6 +24,14 @@ impl Speaker {
 
     fn take(&self) -> Option<Child> {
         self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+/// One line per attempt, so a missing sound can be traced to the panel or to the voice.
+fn note(line: &str) {
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(LOG) {
+        let _ = writeln!(file, "{line}");
     }
 }
 
@@ -44,6 +54,7 @@ pub async fn speak_text(speaker: State<'_, Speaker>, text: String) -> Result<(),
 /// Stops whatever is being read, for a Stop and for a new turn.
 #[tauri::command]
 pub fn stop_speaking(speaker: State<'_, Speaker>) -> Result<(), String> {
+    note("stop_speaking");
     silence(speaker.take());
     Ok(())
 }
@@ -54,12 +65,17 @@ fn speak(speaker: &Speaker, text: &str) -> Result<(), String> {
     silence(speaker.take());
     let spoken = text.trim();
     if spoken.is_empty() {
+        note("speak_text chars=0 (the panel is muted, or it asked for silence)");
         return Ok(());
     }
+    note(&format!("speak_text chars={}", spoken.chars().count()));
     let mut child = Command::new(SAY)
         .stdin(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("could not start the system voice: {error}"))?;
+        .map_err(|error| {
+            note(&format!("say did not start: {error}"));
+            format!("could not start the system voice: {error}")
+        })?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(spoken.as_bytes())
