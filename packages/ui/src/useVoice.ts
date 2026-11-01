@@ -2,7 +2,6 @@ import { MAX_VOICE_AUDIO, MAX_VOICE_TEXT } from "@gentle-dot/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newRequestId, type Send } from "./components/types.ts";
 import { inDesktop } from "./desktop.ts";
-import { speakText, stopSpeakingNative } from "./voice-native.ts";
 import { answerToNotice, guessLanguage, pickVoice, speakableText } from "./speech.ts";
 import { type DotState, isBusy } from "./store.ts";
 import { voiceLanguage } from "./voice-language.ts";
@@ -12,9 +11,11 @@ import {
 	nativeVoiceStatus,
 	onNativeVoice,
 	onVoiceModel,
+	speakText,
 	startNativeVoice,
 	startRefusal,
 	stopNativeVoice,
+	stopSpeakingNative,
 } from "./voice-native.ts";
 
 export type VoicePhase = "idle" | "recording" | "transcribing";
@@ -161,17 +162,18 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	}, []);
 
 	const speakWithSystem = useCallback((text: string) => {
-		const synth = globalThis.speechSynthesis;
-		if (!synth || typeof SpeechSynthesisUtterance === "undefined") {
-			// The desktop webview has no Web Speech API: the app speaks with the system voice instead,
-			// which is also what makes a spoken reply work without any cloud key.
-			if (!inDesktop()) return;
+		// In the desktop app the webview's Web Speech API is absent or a stub that never sounds, and
+		// the cloud voice needs a key: the app speaks with its own system voice, always. The browser
+		// keeps the Web Speech API below.
+		if (inDesktop()) {
 			setSpeaking(true);
 			void speakText(text)
 				.catch(() => undefined)
 				.finally(() => setSpeaking(false));
 			return;
 		}
+		const synth = globalThis.speechSynthesis;
+		if (!synth || typeof SpeechSynthesisUtterance === "undefined") return;
 		const utterance = new SpeechSynthesisUtterance(text);
 		const language = guessLanguage(text) ?? navigator.language.slice(0, 2).toLowerCase();
 		utterance.lang = language;
@@ -447,6 +449,8 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	// A notice the watcher injected is answered aloud: the user needs to hear it and never typed it.
 	const noticed = useRef<string | undefined>(undefined);
 	useEffect(() => {
+		// A muted panel never read this notice, so it must not consume it either.
+		if (mutedNow.current) return;
 		const answer = answerToNotice(state.messages, noticed.current);
 		if (!answer) return;
 		noticed.current = answer.id;

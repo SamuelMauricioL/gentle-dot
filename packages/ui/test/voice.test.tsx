@@ -512,7 +512,10 @@ describe("reviewing a dictation before sending (the default)", () => {
 			{ type: "message_done", messageId: "a1", text: "Hello there" },
 			{ type: "agent_state", state: "idle" },
 		);
-		await waitFor(() => expect(synth.speak).toHaveBeenCalledTimes(1));
+		// The desktop reads with its own voice: the webview's speech synthesis never sounds there.
+		const spoken = () => h.invoke.mock.calls.filter(([command]) => command === "speak_text");
+		await waitFor(() => expect(spoken()).toHaveLength(1));
+		expect(spoken()[0]?.[1]).toEqual({ text: "Hello there" });
 	});
 
 	it("offers sending on stop as a remembered option while recording", async () => {

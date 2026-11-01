@@ -12,6 +12,7 @@ use crate::config::{self, ConnectionInfo, DesktopConfig, DEFAULT_SHORTCUT};
 use crate::daemon::{self, Daemon, RestartOutcome};
 use crate::geometry::{self, Rect};
 use crate::platform::{self, LaunchRequest, Os, DOT_TITLE, PANEL_TITLE};
+use crate::speech;
 use crate::position::{self, DotPosition};
 use crate::secure_store::{self, SecretStore};
 use crate::shortcut;
