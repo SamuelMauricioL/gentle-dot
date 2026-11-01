@@ -515,7 +515,7 @@ describe("reviewing a dictation before sending (the default)", () => {
 		// The desktop reads with its own voice: the webview's speech synthesis never sounds there.
 		const spoken = () => h.invoke.mock.calls.filter(([command]) => command === "speak_text");
 		await waitFor(() => expect(spoken()).toHaveLength(1));
-		expect(spoken()[0]?.[1]).toEqual({ text: "Hello there" });
+		expect(spoken()[0]?.[1]).toMatchObject({ text: "Hello there" });
 	});
 
 	it("offers sending on stop as a remembered option while recording", async () => {
@@ -557,7 +557,8 @@ describe("a notice the daemon injected", () => {
 			{ type: "agent_state", state: "idle" },
 		);
 		await waitFor(() => expect(spoken()).toHaveLength(1));
-		expect(spoken()[0]?.[1]).toEqual({ text: "El pane w7:pF terminó la tarea." });
+		// A Spanish answer names its language, so the app reads it with a Spanish voice.
+		expect(spoken()[0]?.[1]).toEqual({ text: "El pane w7:pF terminó la tarea.", locale: "es" });
 	});
 
 	it("stays silent for a turn the user typed", async () => {

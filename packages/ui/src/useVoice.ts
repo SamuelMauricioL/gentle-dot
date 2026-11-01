@@ -166,8 +166,10 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		// the cloud voice needs a key: the app speaks with its own system voice, always. The browser
 		// keeps the Web Speech API below.
 		if (inDesktop()) {
+			// The same language the Web Speech API path would pick, so the app's voice matches the text.
+			const language = guessLanguage(text) ?? navigator.language.slice(0, 2).toLowerCase();
 			setSpeaking(true);
-			void speakText(text)
+			void speakText(text, language)
 				.catch(() => undefined)
 				.finally(() => setSpeaking(false));
 			return;

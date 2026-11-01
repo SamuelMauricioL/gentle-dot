@@ -189,9 +189,13 @@ export async function onVoiceModel(handler: (event: VoiceModelEvent) => void): P
 	});
 }
 
-/** Reads `text` with the app's own voice (the system one) and resolves when it stops. No cloud key. */
-export function speakText(text: string): Promise<void> {
-	return invoke<void>("speak_text", { text });
+/**
+ * Reads `text` with the app's own voice (the system one) and resolves when it stops. No cloud key.
+ * `locale` is the language the panel chose for that text (`es`, `es_MX`, …): the app picks a voice
+ * for it, so a Spanish answer is not read with an English voice.
+ */
+export function speakText(text: string, locale?: string): Promise<void> {
+	return invoke<void>("speak_text", { text, ...(locale ? { locale } : {}) });
 }
 
 /** Stops whatever the app is reading, for a Stop and before a new turn is read. */
