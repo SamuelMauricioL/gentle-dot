@@ -369,6 +369,8 @@ describe("talking on the desktop", () => {
 
 	it("reads the final answer of a notice aloud, and not the empty message a tool call leaves behind", async () => {
 		desktop({ available: true });
+		// The language chosen in Settings is the one the app reads with (S2).
+		localStorage.setItem("gentle-dot-voice-language", "es-ES");
 		render(<Harness initial={withVoice(false, false)} />);
 		await waitFor(() => expect(talk()).toBeEnabled());
 		server(
@@ -379,8 +381,25 @@ describe("talking on the desktop", () => {
 			{ type: "agent_state", state: "idle" },
 		);
 		await waitFor(() => expect(invoked("speak_text")).toHaveLength(1));
-		// A Spanish answer names its language, so the app reads it with a Spanish voice.
-		expect(invoked("speak_text")[0]?.[1]).toEqual({ text: "El pane w7:pF terminó la tarea.", locale: "es" });
+		expect(invoked("speak_text")[0]?.[1]).toEqual({
+			text: "El pane w7:pF terminó la tarea.",
+			locale: "es-ES",
+		});
+	});
+
+	it("keeps the chosen language when the answer itself reads as English", async () => {
+		desktop({ available: true });
+		localStorage.setItem("gentle-dot-voice-language", "es-ES");
+		render(<Harness initial={withVoice(false, false)} />);
+		await waitFor(() => expect(talk()).toBeEnabled());
+		server(
+			{ type: "user_message", messageId: "u12", text: "[gentle-dot] Pane w7:pF finished", notice: true },
+			{ type: "agent_state", state: "working" },
+			{ type: "message_done", messageId: "a12", text: "The build is done and this is the answer." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("speak_text")).toHaveLength(1));
+		expect(invoked("speak_text")[0]?.[1]).toMatchObject({ locale: "es-ES" });
 	});
 
 	it("stays silent for a turn the user typed", async () => {
@@ -415,15 +434,18 @@ describe("spoken replies", () => {
 		reply("a1", "**Hello** there!\n\n```js\nconsole.log(1)\n```\nSee [the docs](https://x.dev) and `npm i`.");
 		await waitFor(() => expect(synth.speak).toHaveBeenCalledTimes(1));
 		expect(synth.current?.text).toBe("Hello there! See the docs and.");
-		expect(synth.current?.lang).toBe("en");
+		// Nothing chosen (Automatic): the system's language reads it.
+		expect(synth.current?.lang).toBe(navigator.language);
 	});
 
-	it("picks a voice in the reply's language", async () => {
+	it("picks the voice of the language chosen in Settings, not the one the reply reads as", async () => {
+		// "Automatic" is not set: the chosen language commands over any detection (S4).
+		localStorage.setItem("gentle-dot-voice-language", "es-ES");
 		render(<Harness initial={withVoice(true, false)} />);
 		await voiceTurn("hola");
-		reply("a1", "¡Hola! ¿Qué necesitás que haga por vos hoy?");
+		reply("a1", "The build is done and this is the answer.");
 		await waitFor(() => expect(synth.speak).toHaveBeenCalled());
-		expect(synth.current?.lang).toBe("es");
+		expect(synth.current?.lang).toBe("es-ES");
 		expect(synth.current?.voice).toMatchObject({ name: "Paulina" });
 	});
 

@@ -1,7 +1,8 @@
 /**
- * The language macOS speech listens in (S30.6). Apple's recognizer does not detect the language
- * by itself, so a Mac set to English heard Spanish as noise; the local model (Parakeet) detects
- * it and ignores this. Kept in this window's storage; empty means the system language.
+ * The language of the app's voice (S30.6), the one source of truth for it: the recognizer listens in it
+ * and every reading path speaks in it. Apple's recognizer does not detect the language by itself, so a
+ * Mac set to English heard Spanish as noise; the local model (Parakeet) detects it and ignores this.
+ * Kept in this window's storage; empty means the system language.
  */
 const KEY = "gentle-dot-voice-language";
 
@@ -23,6 +24,14 @@ export function voiceLanguage(): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * The language an answer is read aloud in: the one chosen here, else the system's. Nothing guesses it
+ * from the reply's text, so a Spanish user reads every answer in Spanish (S2).
+ */
+export function speechLanguage(): string {
+	return voiceLanguage() ?? navigator.language;
 }
 
 export function setVoiceLanguage(locale: string): void {

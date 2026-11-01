@@ -2,9 +2,9 @@ import { MAX_VOICE_AUDIO, MAX_VOICE_TEXT } from "@gentle-dot/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newRequestId, type Send } from "./components/types.ts";
 import { inDesktop } from "./desktop.ts";
-import { guessLanguage, pickVoice, speakableText } from "./speech.ts";
+import { pickVoice, speakableText } from "./speech.ts";
 import { type DotState, isBusy } from "./store.ts";
-import { voiceLanguage } from "./voice-language.ts";
+import { speechLanguage, voiceLanguage } from "./voice-language.ts";
 import {
 	cancelNativeVoice,
 	type NativeVoiceStatus,
@@ -162,14 +162,15 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	}, []);
 
 	const speakWithSystem = useCallback((text: string) => {
+		// The language chosen in Settings, else the system's: nothing guesses it from the reply, so a
+		// Spanish user reads every answer in Spanish even when the answer names an English file (S2).
+		const locale = speechLanguage();
 		// In the desktop app the webview's Web Speech API is absent or a stub that never sounds, and
 		// the cloud voice needs a key: the app speaks with its own system voice, always. The browser
 		// keeps the Web Speech API below.
 		if (inDesktop()) {
-			// The same language the Web Speech API path would pick, so the app's voice matches the text.
-			const language = guessLanguage(text) ?? navigator.language.slice(0, 2).toLowerCase();
 			setSpeaking(true);
-			void speakText(text, language)
+			void speakText(text, locale)
 				.catch(() => undefined)
 				.finally(() => setSpeaking(false));
 			return;
@@ -177,9 +178,8 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		const synth = globalThis.speechSynthesis;
 		if (!synth || typeof SpeechSynthesisUtterance === "undefined") return;
 		const utterance = new SpeechSynthesisUtterance(text);
-		const language = guessLanguage(text) ?? navigator.language.slice(0, 2).toLowerCase();
-		utterance.lang = language;
-		const voice = pickVoice(synth.getVoices(), language, navigator.language);
+		utterance.lang = locale;
+		const voice = pickVoice(synth.getVoices(), locale.slice(0, 2).toLowerCase(), locale);
 		if (voice) utterance.voice = voice;
 		utterance.onend = () => setSpeaking(false);
 		synth.speak(utterance);
@@ -196,7 +196,7 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 			}
 			const requestId = newRequestId();
 			pendingSpeech.current = { requestId, text };
-			send({ type: "voice_speak", requestId, text });
+			send({ type: "voice_speak", requestId, text, locale: speechLanguage() });
 		},
 		[send, speakWithSystem],
 	);

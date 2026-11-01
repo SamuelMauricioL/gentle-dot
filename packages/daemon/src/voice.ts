@@ -5,6 +5,18 @@ export const SPEECH_URL = "https://api.openai.com/v1/audio/speech";
 const TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe";
 const SPEECH_MODEL = "gpt-4o-mini-tts";
 const SPEECH_VOICE = "alloy";
+/**
+ * The speech model has no language parameter: an instruction is what fixes the language and its accent,
+ * so the panel's choice is carried as one. Only the languages the panel offers are named.
+ */
+const SPEECH_LANGUAGES: Record<string, string> = {
+	es: "Spanish",
+	en: "English",
+	pt: "Portuguese",
+	fr: "French",
+	de: "German",
+	it: "Italian",
+};
 const TIMEOUT_MS = 60_000;
 
 export type VoiceResult<T> = ({ ok: true } & T) | { ok: false; reason: string };
@@ -91,13 +103,19 @@ export class VoiceService {
 		}
 	}
 
-	async speak(text: string): Promise<VoiceResult<{ mime: string; data: string }>> {
+	async speak(text: string, locale?: string): Promise<VoiceResult<{ mime: string; data: string }>> {
 		if (text.trim() === "" || text.length > MAX_VOICE_TEXT) return { ok: false, reason: REASONS.noText };
+		// `es-ES` asks for Spanish: the model reads whatever language the text looks like without this.
+		const language =
+			locale === undefined ? undefined : SPEECH_LANGUAGES[locale.split(/[-_]/)[0]?.toLowerCase() ?? ""];
 		const body = JSON.stringify({
 			model: SPEECH_MODEL,
 			voice: SPEECH_VOICE,
 			input: text,
 			response_format: "mp3",
+			...(language === undefined
+				? {}
+				: { instructions: `Read this text aloud in ${language} (${locale}). Do not switch language.` }),
 		});
 		const response = await this.post("speech", SPEECH_URL, body, "application/json");
 		if (!response.ok) return response;

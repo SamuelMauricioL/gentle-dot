@@ -156,8 +156,11 @@ fn parse_voices(listing: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The voice to read `locale` with: the exact region first, then the language's preferred voices by
-/// name (Mónica and Paulina for Spanish), then any voice of that language, else the system default.
+/// The voice to read `locale` with: the language's own voice for that exact region (Mónica for `es_ES`,
+/// Paulina for `es_MX`), then any voice of that region, then the language's preferred voices by name,
+/// then any voice of that language, else the system default. The names come before the installed order
+/// because a novelty voice can claim the region a language ships with (`say -v ?` lists "Eddy (Spanish
+/// (Spain))" before Mónica).
 fn pick_voice(voices: &[(String, String)], locale: &str) -> Option<String> {
     pick_voice_in(PREFERRED, voices, locale)
 }
@@ -171,25 +174,36 @@ fn pick_voice_in(preferred: &[(&str, &[&str])], voices: &[(String, String)], loc
         .next()
         .unwrap_or(&wanted)
         .to_lowercase();
-    if let Some((name, _)) = voices
+    let same_language: Vec<&(String, String)> = voices
+        .iter()
+        .filter(|(_, voice_locale)| voice_locale.to_lowercase().starts_with(&language))
+        .collect();
+    let names: &[&str] = preferred
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(&language))
+        .map(|(_, names)| *names)
+        .unwrap_or(&[]);
+    let in_region = |voice: &String, voice_locale: &String| voice_locale.eq_ignore_ascii_case(&wanted);
+    for wanted_name in names {
+        if let Some((name, _)) = same_language
+            .iter()
+            .find(|(voice, voice_locale)| voice.eq_ignore_ascii_case(wanted_name) && in_region(voice, voice_locale))
+        {
+            return Some(name.clone());
+        }
+    }
+    if let Some((name, _)) = same_language
         .iter()
         .find(|(_, voice_locale)| voice_locale.eq_ignore_ascii_case(&wanted))
     {
         return Some(name.clone());
     }
-    let same_language: Vec<&(String, String)> = voices
-        .iter()
-        .filter(|(_, voice_locale)| voice_locale.to_lowercase().starts_with(&language))
-        .collect();
-    let named = preferred.iter().find(|(known, _)| known.eq_ignore_ascii_case(&language));
-    if let Some((_, names)) = named {
-        for wanted_name in *names {
-            if let Some((name, _)) = same_language
-                .iter()
-                .find(|(voice, _)| voice.eq_ignore_ascii_case(wanted_name))
-            {
-                return Some(name.clone());
-            }
+    for wanted_name in names {
+        if let Some((name, _)) = same_language
+            .iter()
+            .find(|(voice, _)| voice.eq_ignore_ascii_case(wanted_name))
+        {
+            return Some(name.clone());
         }
     }
     same_language.first().map(|(name, _)| name.clone())
@@ -224,6 +238,16 @@ Eddy (Spanish (Spain)) es_ES    # ¡Hola! Me llamo Eddy.\n";
         let voices = parse_voices(LISTING);
         assert_eq!(pick_voice(&voices, "es_MX"), Some("Paulina".to_string()));
         assert_eq!(pick_voice(&voices, "en_US"), Some("Samantha".to_string()));
+    }
+
+    #[test]
+    fn the_shipped_spanish_voice_wins_over_a_novelty_voice_of_the_same_region() {
+        // The machine's own order: `say -v ?` lists Eddy before Mónica for the same region.
+        let voices = parse_voices(
+            "Eddy (Spanish (Spain)) es_ES    # ¡Hola! Me llamo Eddy.\n\
+Mónica              es_ES    # ¡Hola! Me llamo Mónica.\n",
+        );
+        assert_eq!(pick_voice(&voices, "es-ES"), Some("Mónica".to_string()));
     }
 
     #[test]

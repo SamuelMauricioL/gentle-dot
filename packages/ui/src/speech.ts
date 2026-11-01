@@ -18,18 +18,7 @@ export function speakableText(markdown: string): string {
 	);
 }
 
-const SPANISH = /[ñ¿¡áéíóú]|\b(que|qué|el|los|las|para|por|una|con|está|hola|gracias)\b/gi;
-const ENGLISH = /\b(the|and|you|is|are|to|of|with|this|that|hello|thanks)\b/gi;
-
-/** A best guess of the reply's language (`es` or `en`), or undefined when unclear. */
-export function guessLanguage(text: string): string | undefined {
-	const spanish = text.match(SPANISH)?.length ?? 0;
-	const english = text.match(ENGLISH)?.length ?? 0;
-	if (spanish === 0 && english === 0) return undefined;
-	return spanish > english ? "es" : "en";
-}
-
-/** A system voice for the language, preferring the user's own region. */
+/** A system voice for the language (`es`), preferring the full locale the user chose (`es-ES`). */
 export function pickVoice<V extends { lang: string }>(
 	voices: readonly V[],
 	language: string,

@@ -382,7 +382,11 @@ export type ClientMessage =
 	| { type: "computer_unregister" }
 	/** A recording to turn into text: its audio type and the bytes in base64. */
 	| { type: "voice_transcribe"; requestId: string; mime: string; data: string }
-	| { type: "voice_speak"; requestId: string; text: string }
+	/**
+	 * Reads `text` aloud. `locale` is the language chosen in Settings (`es-ES`); it is never guessed
+	 * from the text, so every reader (OpenAI, the system voice) speaks the same language.
+	 */
+	| { type: "voice_speak"; requestId: string; text: string; locale?: string }
 	/** Sets the web PIN on a server, once (S25.8). */
 	| { type: "pin_set"; pin: string }
 	/** One connector change from the web page on a server, with the PIN ({@link isPinCommand}). */
@@ -534,6 +538,9 @@ const COMPUTER_URL = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/mcp$/;
 const VOICE_MIME =
 	/^audio\/(webm|ogg|mp4|mpeg|mp3|wav|x-wav|m4a|x-m4a|aac|flac)(;\s*codecs="?[A-Za-z0-9.,-]+"?)?$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+/** A language tag: `es`, `es-ES`, `es_MX`. */
+const LOCALE = /^[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,8})?$/;
+const isLocale = (value: unknown): value is string => isString(value) && LOCALE.test(value);
 const isAudio = (value: unknown): value is string =>
 	isString(value) && value.length > 0 && value.length <= MAX_VOICE_AUDIO && BASE64.test(value);
 /** The helper's key goes into an `Authorization` header, so only header-safe characters. */
@@ -689,13 +696,16 @@ export function parseClientMessage(raw: string): ClientMessage | undefined {
 			return isShortString(m.requestId) && isString(m.mime) && VOICE_MIME.test(m.mime) && isAudio(m.data)
 				? { type: "voice_transcribe", requestId: m.requestId, mime: m.mime, data: m.data }
 				: undefined;
-		case "voice_speak":
-			return isShortString(m.requestId) &&
-				isString(m.text) &&
-				m.text.trim() !== "" &&
-				m.text.length <= MAX_VOICE_TEXT
-				? { type: "voice_speak", requestId: m.requestId, text: m.text }
-				: undefined;
+		case "voice_speak": {
+			if (!isShortString(m.requestId) || !isString(m.text) || m.text.trim() === "") return undefined;
+			if (m.text.length > MAX_VOICE_TEXT || !isOptional(m.locale, isLocale)) return undefined;
+			return {
+				type: "voice_speak",
+				requestId: m.requestId,
+				text: m.text,
+				...(m.locale === undefined ? {} : { locale: m.locale as string }),
+			};
+		}
 		case "pin_set":
 			return isPin(m.pin) ? { type: "pin_set", pin: m.pin } : undefined;
 		case "pin_command": {

@@ -11,7 +11,12 @@ import {
 } from "../shortcut.ts";
 import { deviceLabel, deviceValue, missingChoice } from "../voice-device.ts";
 import { setVoiceLanguage, VOICE_LANGUAGES, voiceLanguage } from "../voice-language.ts";
-import { loadVoiceInputOptions, onVoiceDevices, saveVoiceInput, type VoiceInputOptions } from "../voice-native.ts";
+import {
+	loadVoiceInputOptions,
+	onVoiceDevices,
+	saveVoiceInput,
+	type VoiceInputOptions,
+} from "../voice-native.ts";
 import "../settings.css";
 
 type Status =
@@ -326,7 +331,8 @@ export function SettingsPanel({ close }: { close: () => void }) {
 			<section className="provider-section" aria-labelledby="settings-voice-language">
 				<h3 id="settings-voice-language">Voice language</h3>
 				<p className="muted">
-					The language macOS speech listens in. The local voice model detects it by itself.
+					The language the app listens in and reads answers aloud in. The local voice model detects it by
+					itself.
 				</p>
 				<select
 					aria-label="Voice language"
@@ -373,10 +379,16 @@ export function SettingsPanel({ close }: { close: () => void }) {
 						}}
 					/>
 				</label>
-				<button type="button" disabled={wake === undefined || phrase === (wake?.phrase ?? "")} onClick={() => void savePhrase()}>
+				<button
+					type="button"
+					disabled={wake === undefined || phrase === (wake?.phrase ?? "")}
+					onClick={() => void savePhrase()}
+				>
 					Save the words
 				</button>
-				<p className="settings-hint muted">One to four words, two letters or more each. It takes effect on the spot.</p>
+				<p className="settings-hint muted">
+					One to four words, two letters or more each. It takes effect on the spot.
+				</p>
 				{wake?.available === false && wake.reason ? (
 					<p className="settings-hint muted">{wake.reason}</p>
 				) : null}

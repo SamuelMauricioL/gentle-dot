@@ -139,6 +139,18 @@ describe("VoiceService.speak", () => {
 		});
 	});
 
+	it("speaks in the language the panel chose, which the model only takes as instructions", async () => {
+		const { voice, calls } = service(() => new Response(Buffer.from("ID3 fake mp3")));
+		await voice.speak("Done.", "es-ES");
+		expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+			model: "gpt-4o-mini-tts",
+			voice: "alloy",
+			input: "Done.",
+			response_format: "mp3",
+			instructions: "Read this text aloud in Spanish (es-ES). Do not switch language.",
+		});
+	});
+
 	it("refuses empty text and text over the speech limit without calling OpenAI", async () => {
 		const { voice, calls } = service(() => new Response("x"));
 		expect((await voice.speak(" ")).ok).toBe(false);
@@ -240,14 +252,16 @@ describe("voice through the daemon", () => {
 	});
 
 	it("speaks a reply and returns the audio to the window that asked", async () => {
-		const { send, find } = await startWith(KEY, () => new Response(Buffer.from("mp3")));
+		const { send, find, calls } = await startWith(KEY, () => new Response(Buffer.from("mp3")));
 		await find("ready");
-		send({ type: "voice_speak", requestId: "s1", text: "Done." });
+		send({ type: "voice_speak", requestId: "s1", text: "Done.", locale: "es-ES" });
 		expect(await find("voice_speech")).toMatchObject({
 			requestId: "s1",
 			mime: "audio/mpeg",
 			data: Buffer.from("mp3").toString("base64"),
 		});
+		// The panel's language reaches OpenAI, which has no parameter for it beyond the instructions.
+		expect(JSON.parse(String(calls[0]?.init.body)).instructions).toContain("Spanish");
 	});
 
 	it("has voice off with only a ChatGPT sign-in, and says why a request did not work", async () => {

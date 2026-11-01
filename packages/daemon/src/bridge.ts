@@ -543,7 +543,7 @@ export class DotBridge {
 					);
 					return;
 				}
-				const result = await voice.speak(message.text);
+				const result = await voice.speak(message.text, message.locale);
 				this.deliver(
 					client,
 					result.ok

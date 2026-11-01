@@ -51,6 +51,17 @@ describe("voice messages", () => {
 			text: "Hello there",
 		});
 		expect(parse({ type: "voice_speak", requestId: "s1", text: "   " })).toBeUndefined();
+		// The language the panel chose, so the daemon does not have to guess it from the text.
+		expect(parse({ type: "voice_speak", requestId: "s2", text: "Done.", locale: "es-ES" })).toEqual({
+			type: "voice_speak",
+			requestId: "s2",
+			text: "Done.",
+			locale: "es-ES",
+		});
+		expect(
+			parse({ type: "voice_speak", requestId: "s3", text: "Done.", locale: "not a locale!" }),
+		).toBeUndefined();
+		expect(parse({ type: "voice_speak", requestId: "s4", text: "Done.", locale: 7 })).toBeUndefined();
 		expect(
 			parse({ type: "voice_speak", requestId: "s1", text: "a".repeat(MAX_VOICE_TEXT + 1) }),
 		).toBeUndefined();
