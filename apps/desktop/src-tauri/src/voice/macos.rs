@@ -231,7 +231,9 @@ fn start(
     // indicator, no error and no frames, which is the silence this app kept chasing.
     if let Some(uid) = device {
         if selects(uid, core_audio::default_input_uid().as_deref()) {
-            core_audio::select_input(audio_unit(&input), uid).map_err(VoiceError::Failed)?;
+            // SAFETY: `audio_unit(&input)` is this engine's own input unit, and `engine` keeps it
+            // alive for the whole call.
+            unsafe { core_audio::select_input(audio_unit(&input), uid) }.map_err(VoiceError::Failed)?;
         }
     }
     // SAFETY: the node's own format for its output bus, borrowed for the call.
@@ -279,8 +281,8 @@ fn start(
         unsafe { input.removeTapOnBus(0) };
         return Err(VoiceError::Failed(format!("The microphone could not start: {}", describe(&error))));
     }
-    // SAFETY: reading the property back off the unit the engine is running on.
-    let opened = core_audio::opened_input(audio_unit(&input));
+    // SAFETY: reading the property back off the unit `engine` owns, still alive here.
+    let opened = unsafe { core_audio::opened_input(audio_unit(&input)) };
     Ok(Started { engine, tap, opened, rate, channels })
 }
 

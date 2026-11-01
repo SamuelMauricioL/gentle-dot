@@ -9,9 +9,10 @@ use std::time::Duration;
 use tauri::State;
 
 const SAY: &str = "/usr/bin/say";
-/// The Spanish voices macOS ships, in the order a Spanish answer should prefer them.
-const PREFERRED: [&str; 2] = ["Mónica", "Paulina"];
-/// Where every request and failure is recorded while this path is being proven on the machine.
+/// The voices macOS ships, per language, in the order that language should prefer them: adding a
+/// language is a row here, never another condition in `pick_voice`.
+const PREFERRED: &[(&str, &[&str])] = &[("es", &["Mónica", "Paulina"])];
+/// Where a run records each request and failure, written only when `GENTLE_DOT_SPEECH_LOG` is set.
 const LOG: &str = "/tmp/gentle-dot-speak.log";
 const POLL: Duration = Duration::from_millis(80);
 
@@ -29,9 +30,13 @@ impl Speaker {
     }
 }
 
-/// One line per attempt, so a missing sound can be traced to the panel or to the voice.
+/// One line per attempt, so a missing sound can be traced to the panel or to the voice; nothing is
+/// written unless the run asked for it, because a line per reply is not worth a `/tmp` write.
 fn note(line: &str) {
     use std::io::Write as _;
+    if std::env::var_os("GENTLE_DOT_SPEECH_LOG").is_none() {
+        return;
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(LOG) {
         let _ = writeln!(file, "{line}");
     }
@@ -154,6 +159,12 @@ fn parse_voices(listing: &str) -> Vec<(String, String)> {
 /// The voice to read `locale` with: the exact region first, then the language's preferred voices by
 /// name (Mónica and Paulina for Spanish), then any voice of that language, else the system default.
 fn pick_voice(voices: &[(String, String)], locale: &str) -> Option<String> {
+    pick_voice_in(PREFERRED, voices, locale)
+}
+
+/// `pick_voice` with the table passed in, so a test can prove a row it does not ship with is
+/// honoured.
+fn pick_voice_in(preferred: &[(&str, &[&str])], voices: &[(String, String)], locale: &str) -> Option<String> {
     let wanted = locale.replace('-', "_");
     let language = wanted
         .split('_')
@@ -170,11 +181,12 @@ fn pick_voice(voices: &[(String, String)], locale: &str) -> Option<String> {
         .iter()
         .filter(|(_, voice_locale)| voice_locale.to_lowercase().starts_with(&language))
         .collect();
-    if language == "es" {
-        for preferred in PREFERRED {
+    let named = preferred.iter().find(|(known, _)| known.eq_ignore_ascii_case(&language));
+    if let Some((_, names)) = named {
+        for wanted_name in *names {
             if let Some((name, _)) = same_language
                 .iter()
-                .find(|(voice, _)| voice.eq_ignore_ascii_case(preferred))
+                .find(|(voice, _)| voice.eq_ignore_ascii_case(wanted_name))
             {
                 return Some(name.clone());
             }
@@ -185,7 +197,7 @@ fn pick_voice(voices: &[(String, String)], locale: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_voices, pick_voice, Speaker};
+    use super::{parse_voices, pick_voice, pick_voice_in, Speaker};
 
     const LISTING: &str = "Samantha            en_US    # Hello! My name is Samantha.\n\
 Mónica              es_ES    # ¡Hola! Me llamo Mónica.\n\
@@ -219,6 +231,21 @@ Eddy (Spanish (Spain)) es_ES    # ¡Hola! Me llamo Eddy.\n";
         let voices = parse_voices(LISTING);
         // No `es_AR` is installed, so the language's preferred voice reads it.
         assert_eq!(pick_voice(&voices, "es_AR"), Some("Mónica".to_string()));
+    }
+
+    #[test]
+    fn a_second_language_in_the_table_is_honoured_without_a_new_condition() {
+        // A row the app does not ship with: the name it lists wins over the installed order, which
+        // is all that adding a language to the table has to do.
+        let table: &[(&str, &[&str])] = &[("it", &["Luca", "Alice"])];
+        let voices = parse_voices(
+            "Alice               it_IT    # Ciao! Mi chiamo Alice.\n\
+Luca                it_IT    # Ciao! Mi chiamo Luca.\n\
+Samantha            en_US    # Hello! My name is Samantha.\n",
+        );
+        assert_eq!(pick_voice_in(table, &voices, "it_CH"), Some("Luca".to_string()));
+        // A language the table does not name still falls back to its first installed voice.
+        assert_eq!(pick_voice_in(table, &voices, "en_GB"), Some("Samantha".to_string()));
     }
 
     #[test]

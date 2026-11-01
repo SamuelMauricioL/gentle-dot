@@ -19,7 +19,10 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 /** Every notice the watcher injects starts with this, so a notice is recognisable downstream. */
 export const NOTICE_PREFIX = "[gentle-dot]";
 
-/** Report every finished run: the user asked for the watcher to always speak (S5). */
+/**
+ * Zero on purpose: the user asked for the watcher to always speak (S5), so every finished run counts.
+ * `minRunMs` in the constructors below exists only as a test seam, never to raise a production floor.
+ */
 export const MIN_RUN_MS = 0;
 
 /** What herdr knows about the pane that just finished. */
@@ -351,8 +354,9 @@ export class HerdrWatch {
 		// A pane first seen through a status event is subscribed before it can go quiet on us.
 		this.subscribePane(paneId);
 		const elapsed = this.activity.observe(paneId, status, this.options.now?.() ?? Date.now());
-		this.say(`${paneId} ${status}${elapsed === undefined ? "" : ` after ${Math.round(elapsed / 1000)} s`}`);
+		// Only an ending that produces a notice is worth a line: one per status would flood the log.
 		if (elapsed === undefined) return;
+		this.say(`${paneId} ${status} after ${Math.round(elapsed / 1000)} s`);
 		void this.report(socket, paneId, elapsed);
 	}
 

@@ -189,12 +189,7 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	const speak = useCallback(
 		(reply: string) => {
 			const text = speakableText(reply).slice(0, MAX_VOICE_TEXT);
-			if (mutedNow.current) {
-				// The app's speech log records an empty request: that tells a muted panel from a dead reader.
-				if (inDesktop()) void speakText("").catch(() => undefined);
-				return;
-			}
-			if (!text) return;
+			if (!text || mutedNow.current) return;
 			if (!latest.current.voice.speak) {
 				speakWithSystem(text);
 				return;

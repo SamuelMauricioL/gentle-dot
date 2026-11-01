@@ -234,7 +234,12 @@ pub fn default_input_uid() -> Option<String> {
 
 /// Points `unit`'s input at the device with this UID, before the engine is prepared: the format
 /// the engine reports afterwards is the one this device carries.
-pub fn select_input(unit: AudioUnit, uid: &str) -> Result<(), String> {
+///
+/// # Safety
+///
+/// `unit` must be a valid `AudioUnit` owned by this process and not yet released: only the audio
+/// unit an input node hands out is passed here.
+pub unsafe fn select_input(unit: AudioUnit, uid: &str) -> Result<(), String> {
     // Same rule for the unit itself: nothing is passed to CoreAudio that is not there.
     if unit.is_null() {
         return Err("the input node has no audio unit".to_string());
@@ -260,7 +265,12 @@ pub fn select_input(unit: AudioUnit, uid: &str) -> Result<(), String> {
 
 /// The device `unit` is really using, read back from it: what the log reports (S6) and what the
 /// hot-change message names (S5).
-pub fn opened_input(unit: AudioUnit) -> Option<InputDevice> {
+///
+/// # Safety
+///
+/// `unit` must be a valid `AudioUnit` owned by this process and not yet released: reading a
+/// property off a released unit is a use after free in CoreAudio.
+pub unsafe fn opened_input(unit: AudioUnit) -> Option<InputDevice> {
     if unit.is_null() {
         return None;
     }
@@ -400,9 +410,10 @@ mod tests {
     fn a_device_or_a_unit_that_is_gone_is_an_error_not_a_panic() {
         // A null unit is safe on both paths: the UID is refused before the unit is touched, and
         // the unit itself is refused before CoreAudio sees it.
-        let gone = select_input(std::ptr::null_mut(), "no-such-microphone");
+        // SAFETY: a null unit, which both calls refuse before the unit is used.
+        let gone = unsafe { select_input(std::ptr::null_mut(), "no-such-microphone") };
         assert!(gone.is_err(), "a missing device must be an error, never a panic (S3)");
-        assert!(select_input(std::ptr::null_mut(), "").is_err());
-        assert_eq!(opened_input(std::ptr::null_mut()), None);
+        assert!(unsafe { select_input(std::ptr::null_mut(), "") }.is_err());
+        assert_eq!(unsafe { opened_input(std::ptr::null_mut()) }, None);
     }
 }

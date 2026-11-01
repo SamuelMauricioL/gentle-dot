@@ -370,6 +370,18 @@ describe("HerdrWatch", () => {
 		vi.useRealTimers();
 	});
 
+	it("stays quiet about a status that is not an ending, so the log does not grow with every state", async () => {
+		const { watch, sub, lines } = harness();
+		watch.start();
+		sub().emit("connect");
+		await settle();
+		lines.length = 0;
+		sub().send({ event: "pane.agent_status_changed", data: { pane_id: PANE, agent_status: "working" } });
+		await settle();
+		expect(lines).toEqual([]);
+		watch.stop();
+	});
+
 	it("says in the log what it saw and what it injected, so a missing notice can be explained", async () => {
 		const { watch, sub, advance, lines } = harness();
 		watch.start();
