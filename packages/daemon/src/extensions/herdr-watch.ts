@@ -328,9 +328,11 @@ export class HerdrWatch {
 		} catch {
 			return;
 		}
-		// herdr asks with dotted subscription types and answers with underscored event kinds.
-		if (record.event === "pane_agent_detected") this.onDetected(socket, record.data);
-		else if (record.event === "pane_agent_status_changed") this.onStatus(socket, record.data);
+		// The server is inconsistent: `pane_agent_detected` arrives underscored, but
+		// `pane.agent_status_changed` arrives dotted (seen live on 2026-11-01). Accept both names.
+		const kind = typeof record.event === "string" ? record.event.replace(/_/g, ".") : "";
+		if (kind === "pane.agent.detected") this.onDetected(socket, record.data);
+		else if (kind === "pane.agent.status.changed") this.onStatus(socket, record.data);
 	}
 
 	private onDetected(_socket: HerdrSocket, data: unknown): void {
