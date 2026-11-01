@@ -107,7 +107,7 @@ Daemon to client:
 | type | meaning |
 |---|---|
 | `ready` | `agentState`, `conversationId`, `model` (display name only), `features` (`conversations`: the list and new conversation are on; default off); the current `queue`, pending asks, and an `interrupted` notice follow it |
-| `user_message` | a user message entered from any client |
+| `user_message` | a user message entered from any client; `notice: true` when the daemon injected it (a herdr pane finished) rather than the user typing it, which is what makes the panel read that answer aloud |
 | `agent_state` | `starting` \| `idle` \| `thinking` \| `working` \| `needs_you` \| `restarting` \| `error` |
 | `message_delta` | assistant text delta for message `messageId` |
 | `message_done` | final assistant message; `stopped: true` when the user stopped it (Stop, or a switch), `error` with a plain-language explanation when it failed (shown inline in the chat, not as a toast) |
