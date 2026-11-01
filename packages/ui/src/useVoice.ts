@@ -395,12 +395,6 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 				const phase = state.capture?.phase;
 				if (typeof phase === "string" && phase !== "recording" && phaseNow.current === "recording") finish();
 			},
-			// The wake word (S30.7): nobody pressed the button, so the panel mirrors the state the
-			// app already entered and sends the transcript through the same path a stopped note uses.
-			started: () => {
-				if (phaseNow.current === "idle") setPhase("recording");
-			},
-			transcript: (text) => sendTranscript(text),
 		}).catch(() => () => {});
 		return () => {
 			live = false;
