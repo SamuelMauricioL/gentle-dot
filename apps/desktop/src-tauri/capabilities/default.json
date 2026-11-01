@@ -47,7 +47,9 @@
 				"allow-voice-model-remove",
 				"allow-wake-word-status",
 				"allow-wake-word-set",
-				"allow-wake-phrase-set"
+				"allow-wake-phrase-set",
+				"allow-speak-text",
+				"allow-stop-speaking"
 			]
 		},
 		{

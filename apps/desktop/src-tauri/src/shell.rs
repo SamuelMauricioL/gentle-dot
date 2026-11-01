@@ -819,7 +819,9 @@ pub fn run() {
             voice::voice_model_remove,
             voice::wake_word_status,
             voice::wake_word_set,
-            voice::wake_phrase_set
+            voice::wake_phrase_set,
+            speech::speak_text,
+            speech::stop_speaking
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -869,6 +871,7 @@ pub fn run() {
             let (voice_input, voice_model) = voice::start(&handle);
             app.manage(voice_input);
             app.manage(voice_model);
+            app.manage(speech::Speaker::new());
             #[cfg(target_os = "macos")]
             register_panic_shortcut(&handle);
 

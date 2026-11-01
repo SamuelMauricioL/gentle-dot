@@ -30,6 +30,8 @@ const COMMANDS: &[&str] = &[
     "wake_word_status",
     "wake_word_set",
     "wake_phrase_set",
+    "speak_text",
+    "stop_speaking",
     "shortcut_get",
     "shortcut_set",
     "connector_command",

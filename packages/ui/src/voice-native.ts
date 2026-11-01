@@ -188,3 +188,13 @@ export async function onVoiceModel(handler: (event: VoiceModelEvent) => void): P
 		if (event.payload && typeof event.payload.state === "string") handler(event.payload);
 	});
 }
+
+/** Reads `text` with the app's own voice (the system one) and resolves when it stops. No cloud key. */
+export function speakText(text: string): Promise<void> {
+	return invoke<void>("speak_text", { text });
+}
+
+/** Stops whatever the app is reading, for a Stop and before a new turn is read. */
+export function stopSpeakingNative(): Promise<void> {
+	return invoke<void>("stop_speaking");
+}

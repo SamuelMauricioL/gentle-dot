@@ -11,6 +11,7 @@ pub mod health;
 pub mod platform;
 pub mod position;
 pub mod secure_store;
+pub mod speech;
 mod shell;
 pub mod shortcut;
 pub mod status;

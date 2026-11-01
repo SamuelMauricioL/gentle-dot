@@ -2,6 +2,7 @@ import { MAX_VOICE_AUDIO, MAX_VOICE_TEXT } from "@gentle-dot/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newRequestId, type Send } from "./components/types.ts";
 import { inDesktop } from "./desktop.ts";
+import { speakText, stopSpeakingNative } from "./voice-native.ts";
 import { answerToNotice, guessLanguage, pickVoice, speakableText } from "./speech.ts";
 import { type DotState, isBusy } from "./store.ts";
 import { voiceLanguage } from "./voice-language.ts";
@@ -154,12 +155,23 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		audio.current?.pause();
 		audio.current = undefined;
 		globalThis.speechSynthesis?.cancel();
+		// The desktop reads with the system voice, so it has its own process to stop.
+		if (inDesktop()) void stopSpeakingNative().catch(() => undefined);
 		setSpeaking(false);
 	}, []);
 
 	const speakWithSystem = useCallback((text: string) => {
 		const synth = globalThis.speechSynthesis;
-		if (!synth || typeof SpeechSynthesisUtterance === "undefined") return;
+		if (!synth || typeof SpeechSynthesisUtterance === "undefined") {
+			// The desktop webview has no Web Speech API: the app speaks with the system voice instead,
+			// which is also what makes a spoken reply work without any cloud key.
+			if (!inDesktop()) return;
+			setSpeaking(true);
+			void speakText(text)
+				.catch(() => undefined)
+				.finally(() => setSpeaking(false));
+			return;
+		}
 		const utterance = new SpeechSynthesisUtterance(text);
 		const language = guessLanguage(text) ?? navigator.language.slice(0, 2).toLowerCase();
 		utterance.lang = language;
