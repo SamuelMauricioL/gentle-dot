@@ -2,7 +2,7 @@ import { MAX_VOICE_AUDIO, MAX_VOICE_TEXT } from "@gentle-dot/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newRequestId, type Send } from "./components/types.ts";
 import { inDesktop } from "./desktop.ts";
-import { answerToNotice, guessLanguage, pickVoice, speakableText } from "./speech.ts";
+import { guessLanguage, pickVoice, speakableText } from "./speech.ts";
 import { type DotState, isBusy } from "./store.ts";
 import { voiceLanguage } from "./voice-language.ts";
 import {
@@ -452,23 +452,36 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	}, [state.voiceReplies, sendTranscript, finish, speakWithSystem]);
 
 	// A notice the watcher injected is answered aloud: the user needs to hear it and never typed it.
-	const noticed = useRef<string | undefined>(undefined);
+	// A turn the daemon injected is answered aloud with the same mechanism as a dictation: the ids
+	// that existed when the notice arrived, and whatever answer is not among them. The wire flag is
+	// only read here, at arrival, because chat history does not carry it back.
+	const noticeTurn = useRef<Set<string> | undefined>(undefined);
+	const seenNotices = useRef<Set<string>>(new Set());
 	useEffect(() => {
-		// A muted panel never read this notice, so it must not consume it either.
-		if (mutedNow.current) return;
-		const answer = answerToNotice(state.messages, noticed.current);
-		if (!answer) return;
-		noticed.current = answer.id;
-		speak(answer.text);
-	}, [state.messages, speak]);
+		if (noticeTurn.current) return;
+		// Found by id, not by position: a batch of frames can land the notice before the answer in
+		// the same commit, and then it is no longer the last message.
+		const notice = state.messages.findLast(
+			(message) => message.role === "user" && message.notice && !seenNotices.current.has(message.id),
+		);
+		if (!notice) return;
+		seenNotices.current.add(notice.id);
+		const arrival = state.messages.findIndex((message) => message.id === notice.id);
+		noticeTurn.current = new Set(state.messages.slice(0, arrival).map((message) => message.id));
+	}, [state.messages]);
 
 	// Read the reply to a spoken message aloud once the assistant finished it.
 	useEffect(() => {
-		const before = voiceTurn.current;
+		const dictated = voiceTurn.current;
+		const noticed = noticeTurn.current;
+		const before = dictated ?? noticed;
 		if (!before || isBusy(state.agentState)) return;
 		const reply = state.messages.findLast((m) => m.role === "assistant" && !before.has(m.id));
 		if (!reply || reply.streaming) return;
-		voiceTurn.current = undefined;
+		if (dictated) voiceTurn.current = undefined;
+		else noticeTurn.current = undefined;
+		// A turn that ends with nothing to say is consumed, so a later unrelated answer is not read.
+		if (!reply.text.trim()) return;
 		if (!reply.note) speak(reply.text);
 	}, [state.messages, state.agentState, speak]);
 

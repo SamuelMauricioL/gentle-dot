@@ -535,3 +535,44 @@ describe("reviewing a dictation before sending (the default)", () => {
 		expect(box().value).toBe("");
 	});
 });
+
+describe("a notice the daemon injected", () => {
+	function desktop() {
+		h.tauri = true;
+		h.invoke = vi.fn(async (command: string) =>
+			command === "voice_status" ? { available: true } : undefined,
+		);
+	}
+	const spoken = () => h.invoke.mock.calls.filter(([command]) => command === "speak_text");
+
+	it("reads the final answer aloud, and not the empty message a tool call leaves behind", async () => {
+		desktop();
+		render(<Harness initial={withVoice(false, false)} />);
+		await waitFor(() => expect(talk()).toBeEnabled());
+		server(
+			{ type: "user_message", messageId: "u9", text: "[gentle-dot] Pane w7:pF finished", notice: true },
+			{ type: "agent_state", state: "working" },
+			{ type: "message_done", messageId: "a9", text: "" },
+			{ type: "message_done", messageId: "a10", text: "El pane w7:pF terminó la tarea." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(spoken()).toHaveLength(1));
+		expect(spoken()[0]?.[1]).toEqual({ text: "El pane w7:pF terminó la tarea." });
+	});
+
+	it("stays silent for a turn the user typed", async () => {
+		desktop();
+		render(<Harness initial={withVoice(false, false)} />);
+		await waitFor(() => expect(talk()).toBeEnabled());
+		server(
+			{ type: "user_message", messageId: "u11", text: "hola" },
+			{ type: "agent_state", state: "working" },
+			{ type: "message_done", messageId: "a11", text: "Hola." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await act(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 30));
+		});
+		expect(spoken()).toHaveLength(0);
+	});
+});
