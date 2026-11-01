@@ -211,6 +211,14 @@ describe.skipIf(skipBuild)("build:runtime", () => {
 		expect(lockedEnginePackages({ "@earendil-works/pi-codemode": "1.4.0" }, lockfile)).toEqual({});
 	});
 
+	it("pins the engine packages this repository's own lockfile resolved", () => {
+		// The synthetic lockfiles above prove the rules; this one catches a dependency bump that leaves
+		// an engine package on two versions in the real pnpm-lock.yaml, which no longer fits the engine.
+		const overrides = lockedEnginePackages({ "@earendil-works/pi-coding-agent": "1.4.0" });
+		expect(overrides["@earendil-works/pi-codemode"]).toMatch(/^\d+\.\d+\.\d+/);
+		expect(overrides["@earendil-works/pi-ai"]).toMatch(/^\d+\.\d+\.\d+/);
+	});
+
 	it("runs its self-check from the output with the engine resolved inside it", () => {
 		symlinkSync(join(PACKAGE, "node_modules"), join(out, "daemon", "node_modules"));
 		const check = spawnSync(process.execPath, [join(out, "daemon", "cli.mjs"), "--self-check"], {
