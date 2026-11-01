@@ -2,7 +2,7 @@ import { MAX_VOICE_AUDIO, MAX_VOICE_TEXT } from "@gentle-dot/protocol";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { newRequestId, type Send } from "./components/types.ts";
 import { inDesktop } from "./desktop.ts";
-import { guessLanguage, pickVoice, speakableText } from "./speech.ts";
+import { answerToNotice, guessLanguage, pickVoice, speakableText } from "./speech.ts";
 import { type DotState, isBusy } from "./store.ts";
 import { voiceLanguage } from "./voice-language.ts";
 import {
@@ -431,6 +431,15 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 			}
 		}
 	}, [state.voiceReplies, sendTranscript, finish, speakWithSystem]);
+
+	// A notice the watcher injected is answered aloud: the user needs to hear it and never typed it.
+	const noticed = useRef<string | undefined>(undefined);
+	useEffect(() => {
+		const answer = answerToNotice(state.messages, noticed.current);
+		if (!answer) return;
+		noticed.current = answer.id;
+		speak(answer.text);
+	}, [state.messages, speak]);
 
 	// Read the reply to a spoken message aloud once the assistant finished it.
 	useEffect(() => {

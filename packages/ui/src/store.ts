@@ -104,6 +104,8 @@ export interface ChatMessage {
 	earlier?: boolean;
 	/** Files the user sent with the message. */
 	attachments?: AttachmentInfo[];
+	/** A notice the daemon injected, not something the user typed: its answer is read aloud. */
+	notice?: true;
 }
 
 export interface Notice {
@@ -260,6 +262,7 @@ function reduceServer(state: DotState, message: ServerMessage): DotState {
 						streaming: false,
 						activities: [],
 						...(message.attachments ? { attachments: message.attachments } : {}),
+						...(message.notice ? { notice: true as const } : {}),
 					},
 				],
 			};

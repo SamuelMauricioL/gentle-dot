@@ -38,3 +38,21 @@ export function pickVoice<V extends { lang: string }>(
 	const matching = voices.filter((v) => v.lang.toLowerCase().startsWith(language));
 	return matching.find((v) => v.lang.toLowerCase() === preferred.toLowerCase()) ?? matching[0];
 }
+
+/** The answer owed to a notice the daemon injected, once that answer is finished. */
+export function answerToNotice(
+	messages: readonly { id: string; role: string; text: string; streaming: boolean; notice?: true }[],
+	alreadyRead?: string,
+): { id: string; text: string } | undefined {
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		const notice = messages[index];
+		if (!notice || notice.role !== "user" || !notice.notice) continue;
+		if (alreadyRead === notice.id) return undefined;
+		const answer = messages
+			.slice(index + 1)
+			.findLast((message) => message.role === "assistant" && !message.streaming);
+		if (!answer) return undefined;
+		return { id: notice.id, text: answer.text };
+	}
+	return undefined;
+}

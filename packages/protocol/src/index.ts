@@ -408,7 +408,14 @@ export type ServerPayload =
 	  }
 	| { type: "pin_status"; pin: PinStatus }
 	| { type: "agent_state"; state: AgentState }
-	| { type: "user_message"; messageId: string; text: string; attachments?: AttachmentInfo[] }
+	| {
+			type: "user_message";
+			messageId: string;
+			text: string;
+			attachments?: AttachmentInfo[];
+			/** Injected by the daemon (a herdr notice), not typed by the user: its answer is read aloud. */
+			notice?: true;
+	  }
 	| { type: "message_delta"; messageId: string; delta: string }
 	| {
 			type: "message_done";

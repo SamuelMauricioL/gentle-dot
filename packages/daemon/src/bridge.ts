@@ -34,6 +34,7 @@ import {
 } from "./conversations.ts";
 import { directAccess, type EngineAccess } from "./engine-access.ts";
 import { DRAFT_STATUS_KEY } from "./extensions/approval-guard.ts";
+import { NOTICE_PREFIX } from "./extensions/herdr-watch.ts";
 import { describeTool, textOf } from "./presentation.ts";
 import {
 	LiveModelSwitch,
@@ -1255,6 +1256,8 @@ export class DotBridge {
 				messageId: `u${++this.nextMessage}`,
 				text,
 				...(attachments.length > 0 ? { attachments } : {}),
+				// A notice the watcher injected is answered aloud, so the client has to know it was not typed.
+				...(text.startsWith(NOTICE_PREFIX) ? { notice: true as const } : {}),
 			});
 		}
 		if (message?.role === "assistant") this.assistantId = `m${++this.nextMessage}`;

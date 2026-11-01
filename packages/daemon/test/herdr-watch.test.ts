@@ -4,6 +4,7 @@ import {
 	HerdrWatch,
 	herdrSocketPath,
 	MIN_RUN_MS,
+	NOTICE_PREFIX,
 	notificationText,
 	PaneActivity,
 } from "../src/extensions/herdr-watch.ts";
@@ -98,6 +99,10 @@ describe("notificationText", () => {
 
 	it("uses the title when herdr reports one", () => {
 		expect(notificationText(pane, MINUTE)).toContain("π - bac_latam");
+	});
+
+	it("starts every notice with the marker the daemon looks for, so its answer can be read aloud", () => {
+		expect(notificationText(pane, MINUTE).startsWith(NOTICE_PREFIX)).toBe(true);
 	});
 
 	it("says nothing about a title it was not given", () => {

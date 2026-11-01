@@ -16,6 +16,9 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+/** Every notice the watcher injects starts with this, so a notice is recognisable downstream. */
+export const NOTICE_PREFIX = "[gentle-dot]";
+
 /** Report every finished run: the user asked for the watcher to always speak (S5). */
 export const MIN_RUN_MS = 0;
 
@@ -67,7 +70,7 @@ export function notificationText(pane: HerdrPane, elapsedMs: number): string {
 			: `${Math.round(elapsedMs / 60_000)} min`;
 	const title = pane.title ? ` ("${pane.title}")` : "";
 	return (
-		`[gentle-dot] Pane ${pane.paneId}${title} ran ${pane.agent} for ${duration} and finished. ` +
+		`${NOTICE_PREFIX} Pane ${pane.paneId}${title} ran ${pane.agent} for ${duration} and finished. ` +
 		`Its Pi session file is ${pane.sessionFile}. ` +
 		"Read its last turn and tell the user what that agent did, in two or three sentences."
 	);
