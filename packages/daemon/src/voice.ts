@@ -4,7 +4,7 @@ export const TRANSCRIBE_URL = "https://api.openai.com/v1/audio/transcriptions";
 export const SPEECH_URL = "https://api.openai.com/v1/audio/speech";
 const TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe";
 const SPEECH_MODEL = "gpt-4o-mini-tts";
-const SPEECH_VOICE = "alloy";
+const SPEECH_VOICE = "nova";
 /**
  * The speech model has no language parameter: an instruction is what fixes the language and its accent,
  * so the panel's choice is carried as one. Only the languages the panel offers are named.
