@@ -13,7 +13,8 @@
 //! `Voice` is the pure state machine between them (idle → starting → recording → stopping,
 //! single flight, cancel, error mapping, level throttling, locale fallback), tested on every OS
 //! with fakes. The objc2 bindings live in `macos`; Linux records through a command-line recorder
-//! (`pipe`); elsewhere the commands answer "unavailable".
+//! (`pipe`) and Windows through WASAPI (`wasapi`, on a `capture_thread`), both with the local
+//! model; elsewhere the commands answer "unavailable".
 //!
 //! SpeechAnalyzer/SpeechTranscriber (macOS 26) are Swift-only, with no Objective-C interface to
 //! bind from Rust, and the app supports macOS 12.3, so `SFSpeechRecognizer` is the recognizer.
@@ -30,6 +31,8 @@
 
 pub mod app;
 pub mod audio;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod capture_thread;
 #[cfg(target_os = "macos")]
 pub mod core_audio;
 pub mod engine;
@@ -44,6 +47,8 @@ pub mod parakeet;
 #[cfg(unix)]
 pub mod pipe;
 pub mod wake;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod wasapi;
 
 pub use machine::{ListenEvent, ListenEvents, Sink, Voice};
 pub use wake::{Detection, WakeWord};
@@ -74,7 +79,14 @@ pub const TRANSCRIPT_EVENT: &str = "voice://transcript";
 /// The microphone list the panel shows, pushed whenever the Mac's devices change (S1, S2):
 /// `{devices:[{uid,name}], chosen, default}`, the same payload `voice_input_options` answers.
 pub const DEVICES_EVENT: &str = "voice://devices";
-pub const UNSUPPORTED: &str = "Voice input is available on macOS and Linux.";
+pub const UNSUPPORTED: &str = "Voice input is available on macOS, Linux, and Windows.";
+/// Where the user turns the microphone back on. Windows asks no app: the top-level switch and
+/// the one for desktop apps both have to be on, and they cover every desktop app.
+const MICROPHONE_DENIED: &str = if cfg!(windows) {
+    "Microphone access is off for desktop apps. In Settings → Privacy & security → Microphone, turn on Microphone access and Let desktop apps access your microphone."
+} else {
+    "Microphone access is off for Gentle Dot. Turn it on in System Settings → Privacy & Security → Microphone."
+};
 
 /// The `voice_status` reply: `{available, reason?}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -163,7 +175,7 @@ pub enum VoiceError {
     MicrophoneDenied,
     MicrophoneRestricted,
     NoRecognizer(String),
-    /// The local model is the only engine here (Linux) and it is not downloaded.
+    /// The local model is the only engine here (Linux, Windows) and it is not downloaded.
     NoModel,
     NoMicrophone,
     /// Linux: neither `parec` nor `arecord` is installed.
@@ -184,9 +196,7 @@ impl fmt::Display for VoiceError {
                 "Speech Recognition is off for Gentle Dot. Turn it on in System Settings → Privacy & Security → Speech Recognition.",
             ),
             VoiceError::SpeechRestricted => f.write_str("Speech Recognition is restricted on this Mac."),
-            VoiceError::MicrophoneDenied => f.write_str(
-                "Microphone access is off for Gentle Dot. Turn it on in System Settings → Privacy & Security → Microphone.",
-            ),
+            VoiceError::MicrophoneDenied => f.write_str(MICROPHONE_DENIED),
             VoiceError::MicrophoneRestricted => f.write_str("Microphone access is restricted on this Mac."),
             VoiceError::NoRecognizer(locale) => write!(f, "Speech recognition is not available for {locale}."),
             VoiceError::NoModel => f.write_str("Download the local voice model to use voice input."),
@@ -357,8 +367,18 @@ mod tests {
         assert_eq!(serde_json::to_value(VoiceStatus::available()).unwrap(), serde_json::json!({"available": true}));
         assert_eq!(
             serde_json::to_value(VoiceStatus::unavailable(UNSUPPORTED)).unwrap(),
-            serde_json::json!({"available": false, "reason": "Voice input is available on macOS and Linux."})
+            serde_json::json!({"available": false, "reason": "Voice input is available on macOS, Linux, and Windows."})
         );
+    }
+
+    #[test]
+    fn a_denied_microphone_points_to_this_platforms_privacy_setting() {
+        let expected = if cfg!(windows) {
+            "Microphone access is off for desktop apps. In Settings → Privacy & security → Microphone, turn on Microphone access and Let desktop apps access your microphone."
+        } else {
+            "Microphone access is off for Gentle Dot. Turn it on in System Settings → Privacy & Security → Microphone."
+        };
+        assert_eq!(VoiceError::MicrophoneDenied.to_string(), expected);
     }
 
     #[test]

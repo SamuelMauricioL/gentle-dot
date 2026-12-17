@@ -34,6 +34,8 @@ const COMMANDS: &[&str] = &[
     "stop_speaking",
     "shortcut_get",
     "shortcut_set",
+    "memory_get",
+    "memory_set",
     "connector_command",
 ];
 

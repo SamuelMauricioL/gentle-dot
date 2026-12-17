@@ -30,7 +30,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # build script downloads the prebuilt static libraries from the sherpa-onnx GitHub release unless
 # SHERPA_ONNX_LIB_DIR or SHERPA_ONNX_ARCHIVE_DIR points at a local copy). The model itself is
 # downloaded only when the user asks, over HTTPS, checked against a pinned SHA-256, and unpacked.
-sherpa-onnx = "1.13.8"
+sherpa-onnx = "2.0.4"
 ureq = { version = "2.12", default-features = false, features = ["tls", "proxy-from-env"] }
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
@@ -38,10 +38,11 @@ bzip2 = "0.6"
 
 # Private daemon transport/lifecycle (T1); pinned to the version already in Cargo.lock.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_IO", "Win32_System_Registry", "Win32_UI_Controls", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
-# Voice capture through WASAPI and computer control through UI Automation and shell links (COM interfaces
-# windows-sys does not bind); the version Tauri already uses.
-windows = { version = "=0.62.2", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Storage_FileSystem", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_Shell"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_IO", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_UI_Controls", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Wdk_System_SystemServices"] }
+# Voice capture through WASAPI and computer control through UI Automation, shell links, and window
+# properties (a minimized Store app's name): COM interfaces windows-sys does not bind; the version
+# Tauri already uses.
+windows = { version = "=0.62.2", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Storage_FileSystem", "Win32_System_Variant", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
 
 # The computer-control helper (S24) is macOS only.
 [target.'cfg(target_os = "macos")'.dependencies]

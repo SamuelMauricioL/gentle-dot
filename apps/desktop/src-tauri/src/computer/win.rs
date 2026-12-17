@@ -1,8 +1,9 @@
 //! The Windows desktop for computer control (S24 on Windows): input through `SendInput`, and
 //! screenshots of the monitor under the pointer through GDI. Gentle Dot's own windows are
 //! left out of captures by their display affinity (`WDA_EXCLUDEFROMCAPTURE`): the glow and the
-//! dialogs always, the Dot and the panel while a session is active (Windows cannot leave a window
-//! out of one capture only, and the user's own screenshots should still show them).
+//! dialogs always; the Dot and the panel, hidden during every call anyway, only for the length
+//! of each capture, so the user's own screenshots show them even during a session (Windows
+//! cannot leave a window out of one capture only).
 //!
 //! Points are physical pixels of the virtual screen: the app is per-monitor DPI aware, so the
 //! pointer, the monitors, and `SendInput` all use them.
@@ -25,19 +26,24 @@ use super::coords::{fit_long_edge, Point, ScreenshotGeometry, MAX_LONG_EDGE};
 use super::encode::{bgra_to_jpeg, JPEG_QUALITY};
 use super::blocklist::{blocked_name, blocked_reason, AppIdentity, UNIDENTIFIED};
 use super::risk::{AxElement, Focus};
+use super::glow::Frame;
 use super::winaccess::{element, is_default, known_chain, unreadable, UIA_BUTTON, UIA_WINDOW};
 use super::winapps::{
-    answers_to, app_pids, executable_target, fronts_same_app, hosted_page, request, shortcut_named, strip_ci, Request,
-    TopWindow,
+    active_entries, answers_to, distinct_names, executable_target, fronts_same_app, hosted_page, listed_name,
+    listed_windows, request, shortcut_named, strip_ci, Request, TopWindow,
 };
-use super::winput::{checks_typing_target, releases, send_batches, settles, steps, Step, VirtualScreen};
+use super::winput::{
+    checks_held_modifiers, checks_typing_target, releases, send_batches, settles, steps, without_held_modifiers, Step,
+    VirtualScreen,
+};
 use super::{
-    runs_as_administrator, AppInfo, Capture, InputEvent, KeyboardRecipient, MouseButton, TypedError,
-    KEYS_CHANGED_WHILE_TYPING,
+    runs_as_administrator, AppInfo, Capture, InputEvent, KeyboardRecipient, MouseButton, ScreenshotsUnsupported,
+    TypedError, KEYS_CHANGED_WHILE_TYPING,
 };
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, ERROR_TIMEOUT, HWND, LPARAM, POINT, RECT,
@@ -54,13 +60,14 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetMonitorInfoW, MonitorFromPoint,
     ReleaseDC, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CAPTUREBLT, DIB_RGB_COLORS, HALFTONE, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT,
@@ -73,7 +80,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WindowFromPoint, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GWL_EXSTYLE,
     GW_OWNER, ICONINFO, SMTO_ABORTIFHUNG, SM_CXCURSOR, SM_CXVIRTUALSCREEN, SM_CYCURSOR, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WM_NULL, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, SetWindowLongPtrW, SetWindowPos, HWND_TOPMOST,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
 };
 
 /// Pause between the events of one action, so apps see distinct presses (as on macOS).
@@ -238,7 +246,7 @@ pub fn post(event: &InputEvent) -> Result<(), String> {
 
 /// Posts a typed chunk, a Return, or a key only to the recipient the shared guard approved: the
 /// windows it is bound to must still belong to the approved front app and focused app. A refusal
-/// before anything of it was sent is `RecipientChanged` or `FrontUnknown`, which the helper words
+/// before anything of it was sent is a `TypedError` refusal, which the helper words
 /// from what earlier chunks sent.
 pub fn post_typed(event: &InputEvent, recipient: &KeyboardRecipient) -> Result<(), TypedError> {
     post_input(event, Some(recipient))
@@ -276,6 +284,17 @@ fn post_input(event: &InputEvent, approved: Option<&KeyboardRecipient>) -> Resul
         }
     }
     let plan = steps(event, &virtual_screen()).map_err(TypedError::Failed)?;
+    // Sample after recipient queries and before any of this event's own modifiers or buttons go
+    // down (a refused drag presses nothing). Pointer refusals reach the agent through `post`.
+    // Do not sample inside the step loop: ctrl+t would then observe its own injected Ctrl.
+    // This is a snapshot, not an atomic fence against a user pressing a key during SendInput.
+    if checks_held_modifiers(event) {
+        without_held_modifiers(
+            // SAFETY: plain key-state query using the Windows virtual-key codes in winput.
+            |key| unsafe { GetAsyncKeyState(i32::from(key)) },
+            || Ok(()),
+        )?;
+    }
     let mut done = 0;
     for batch in send_batches(&plan) {
         let checked = checks_typing_target(&batch[0])
@@ -409,7 +428,29 @@ fn draw_pointer(canvas: &Canvas, frame: MonitorFrame, width: u32, height: u32) {
 /// A screenshot of the monitor under the pointer, downscaled to `MAX_LONG_EDGE`, Gentle Dot's
 /// windows excluded.
 pub fn capture() -> Result<Capture, String> {
-    exclude_own_windows()?;
+    let baseline = capture_baseline()?;
+    let changed = exclude_own_windows()?;
+    let shot = super::capture_order::capture(wait_for_composition, grab);
+    // A window of ours can show during the copy and be gone by now (the user opens the panel and
+    // closes it again, Stop gives the Dot back, a dialog opens and closes). Every change of our
+    // windows runs inside a `WindowChange`, and an image taken while one overlapped it is not
+    // returned. Checked after the windows, so a change ending between the two is still seen. The
+    // windows this capture excluded go back as they were, so the user's own screenshots show them
+    // (#163 finding 3).
+    let excluded = own_windows_excluded();
+    let clean = excluded && unchanged_since(baseline);
+    restore_affinity(&changed);
+    let shot = shot?;
+    if !clean {
+        return Err(OWN_WINDOW_SHOWN.into());
+    }
+    Ok(shot)
+}
+
+const OWN_WINDOW_SHOWN: &str = "Gentle Dot's window could show in the screenshot, so it was not taken. Take another.";
+
+/// The screenshot itself, once Gentle Dot's windows are out of it.
+fn grab() -> Result<Capture, String> {
     let pointer = pointer_location().ok_or("cannot read the pointer position")?;
     let frame = monitor_at(pointer).ok_or("no display under the pointer")?;
     if frame.width <= 0 || frame.height <= 0 {
@@ -453,42 +494,162 @@ pub fn exclude_from_capture(hwnd: *mut c_void) -> Result<(), String> {
     set_capture_excluded(hwnd, true)
 }
 
-/// Makes sure no visible window of this process shows in the capture about to be taken: the
-/// session's own exclusion is applied later on the main thread, so it is not relied on here. A
-/// window newly excluded is out of the picture after the next composition (`DwmFlush`).
-fn exclude_own_windows() -> Result<(), String> {
+/// Every top-level window, front to back, or why they cannot be listed.
+fn enumerate_windows() -> Result<Vec<HWND>, String> {
     unsafe extern "system" fn collect(hwnd: HWND, state: LPARAM) -> i32 {
         // SAFETY: `state` is the vector passed below, alive for the whole enumeration.
         unsafe { (*(state as *mut Vec<HWND>)).push(hwnd) };
         1
     }
     let mut handles: Vec<HWND> = Vec::new();
-    // SAFETY: the callback only appends to `handles`, which outlives the call.
-    unsafe { EnumWindows(Some(collect), &mut handles as *mut Vec<HWND> as LPARAM) };
+    // SAFETY: the callback only appends to `handles`, which outlives the call. It never stops the
+    // enumeration, so 0 is a failure, and a list that may be missing windows is no list.
+    if unsafe { EnumWindows(Some(collect), &mut handles as *mut Vec<HWND> as LPARAM) } == 0 {
+        return Err(enumeration_failure(std::io::Error::last_os_error()));
+    }
+    Ok(handles)
+}
+
+/// Why `EnumWindows` failed. It may fail without setting an error code, which would read "(os error 0)".
+fn enumeration_failure(error: std::io::Error) -> String {
+    match error.raw_os_error() {
+        Some(0) | None => "EnumWindows failed without an error code".to_string(),
+        Some(_) => error.to_string(),
+    }
+}
+
+/// The visible top-level windows of this process, or why they cannot be listed.
+fn own_visible_windows() -> Result<Vec<HWND>, String> {
+    let mut handles = enumerate_windows().map_err(|error| format!("cannot list its windows: {error}"))?;
     let own = std::process::id() as i32;
-    let mut changed = false;
-    for hwnd in handles {
-        // SAFETY: plain queries on a window handle (a vanished window just reads as hidden).
-        if window_pid(hwnd) != own || unsafe { IsWindowVisible(hwnd) } == 0 {
+    // SAFETY: plain queries on a window handle (a vanished window just reads as hidden).
+    handles.retain(|&hwnd| window_pid(hwnd) == own && unsafe { IsWindowVisible(hwnd) } != 0);
+    Ok(handles)
+}
+
+fn is_excluded(hwnd: HWND) -> bool {
+    let mut affinity = 0u32;
+    // SAFETY: `affinity` is a valid out-pointer.
+    (unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) }) != 0 && affinity == WDA_EXCLUDEFROMCAPTURE
+}
+
+/// Wait even when no visible windows needed exclusion: a just-hidden panel may still be composed.
+fn wait_for_composition() -> Result<(), String> {
+    // No timeout: if DwmFlush stalls, it holds the tool call open with no ceiling.
+    // SAFETY: a plain call; it waits for the next composition.
+    let result = unsafe { DwmFlush() };
+    if result < 0 {
+        Err(format!("Cannot wait for Windows composition (DwmFlush HRESULT 0x{:08X}), so no screenshot was taken.", result as u32))
+    } else {
+        Ok(())
+    }
+}
+
+/// Makes sure no visible window of this process shows in the capture about to be taken, and
+/// returns the ones it had to exclude, for `restore_affinity` once the capture is taken.
+fn exclude_own_windows() -> Result<Vec<(HWND, u32)>, String> {
+    let mut changed = Vec::new();
+    let windows = own_visible_windows().map_err(|error| format!("Gentle Dot's window would show in the screenshot: {error}"))?;
+    for hwnd in windows.into_iter().filter(|&hwnd| !is_excluded(hwnd)) {
+        let mut previous = 0;
+        // SAFETY: a query on our window with a valid out-pointer.
+        if unsafe { GetWindowDisplayAffinity(hwnd, &mut previous) } == 0 {
+            restore_affinity(&changed);
+            return Err(format!("{OWN_WINDOW_SHOWN} Cannot read its capture affinity."));
+        }
+        if previous == WDA_EXCLUDEFROMCAPTURE {
             continue;
         }
-        let mut affinity = 0u32;
-        // SAFETY: `affinity` is a valid out-pointer.
-        if unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } == 0 || affinity != WDA_EXCLUDEFROMCAPTURE {
-            set_capture_excluded(hwnd, true).map_err(|e| format!("Gentle Dot's window would show in the screenshot: {e}"))?;
-            changed = true;
+        if let Err(error) = set_capture_excluded(hwnd, true) {
+            restore_affinity(&changed);
+            return Err(format!("Gentle Dot's window would show in the screenshot: {error}"));
+        }
+        changed.push((hwnd, previous));
+    }
+    Ok(changed)
+}
+
+/// Whether every visible window of this process is still out of captures.
+fn own_windows_excluded() -> bool {
+    every_window_excluded(own_visible_windows())
+}
+
+/// Whether every window listed is out of captures; windows that could not be listed are not.
+fn every_window_excluded(windows: Result<Vec<HWND>, String>) -> bool {
+    windows.is_ok_and(|windows| windows.into_iter().all(is_excluded))
+}
+
+/// How many changes of this process's windows began or ended: one shown or hidden, let show in
+/// captures again, or a dialog that could not be kept out of them, for its whole life.
+static OWN_WINDOW_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// How many such changes are under way.
+static OWN_WINDOWS_CHANGING: AtomicUsize = AtomicUsize::new(0);
+
+const OWN_WINDOW_BUSY: &str =
+    "A Gentle Dot window is opening, closing, or waiting for you, so no screenshot was taken. Take another in a moment.";
+
+/// A change of this process's windows under way, from before it starts until after it ends (when
+/// dropped). A capture that overlaps one in any way is not returned: either one is under way when
+/// it starts, or the count moved by the time it ends. The order matters: a change is marked under
+/// way before it is counted, and counted before it is no longer under way; a capture reads the
+/// count before what is under way when it starts, and the other way round when it ends.
+#[must_use]
+pub(crate) struct WindowChange(());
+
+impl WindowChange {
+    pub(crate) fn begin() -> WindowChange {
+        OWN_WINDOWS_CHANGING.fetch_add(1, Ordering::SeqCst);
+        OWN_WINDOW_CHANGES.fetch_add(1, Ordering::SeqCst);
+        WindowChange(())
+    }
+}
+
+impl Drop for WindowChange {
+    fn drop(&mut self) {
+        OWN_WINDOW_CHANGES.fetch_add(1, Ordering::SeqCst);
+        OWN_WINDOWS_CHANGING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The count a capture compares with when it ends, or why it cannot start.
+fn capture_baseline() -> Result<u64, String> {
+    let changes = OWN_WINDOW_CHANGES.load(Ordering::SeqCst);
+    if OWN_WINDOWS_CHANGING.load(Ordering::SeqCst) > 0 {
+        return Err(OWN_WINDOW_BUSY.into());
+    }
+    Ok(changes)
+}
+
+/// Whether no change of our windows overlapped the capture that started at `baseline`.
+fn unchanged_since(baseline: u64) -> bool {
+    OWN_WINDOWS_CHANGING.load(Ordering::SeqCst) == 0 && OWN_WINDOW_CHANGES.load(Ordering::SeqCst) == baseline
+}
+
+/// Lets the windows a capture excluded show in screenshots again, as they did before it. A window
+/// that vanished meanwhile just fails; any failure is logged, since a window left out would be
+/// missing from the user's own screenshots.
+fn restore_affinity(changed: &[(HWND, u32)]) {
+    let mut saved = CALL_AFFINITIES.lock().unwrap_or_else(|error| error.into_inner());
+    for &(hwnd, previous) in changed {
+        // A hide may have taken ownership since enumeration. Hand it the original affinity
+        // instead of undoing its exclusion; it restores after showing, or at call end if left hidden.
+        if let Some(index) = super::capture_order::current_window(&saved, hwnd as usize, call_handles()) {
+            saved[index].1.1 = previous;
+            continue;
+        }
+        let _change = WindowChange::begin();
+        // SAFETY: restore the value read from this window before excluding it.
+        if unsafe { SetWindowDisplayAffinity(hwnd, previous) } == 0 {
+            eprintln!("gentle-dot: a window may stay out of screenshots: {}", std::io::Error::last_os_error());
         }
     }
-    if changed {
-        // SAFETY: a plain call; it waits for the next composition.
-        unsafe { DwmFlush() };
-    }
-    Ok(())
 }
 
 /// Leaves a window of this process out of screenshots, or lets it show in them again.
 pub fn set_capture_excluded(hwnd: *mut c_void, excluded: bool) -> Result<(), String> {
     let affinity = if excluded { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    // Letting a window show again is a change a capture under way must see, whatever its result.
+    let _change = (!excluded).then(WindowChange::begin);
     // SAFETY: a plain call on a window handle of this process.
     if unsafe { SetWindowDisplayAffinity(hwnd, affinity) } != 0 {
         Ok(())
@@ -564,16 +725,9 @@ fn app_pid(root: HWND) -> Option<i32> {
 }
 
 /// Every top-level window, front to back, with the app it belongs to.
-fn top_windows() -> Vec<(HWND, TopWindow)> {
-    unsafe extern "system" fn collect(hwnd: HWND, state: LPARAM) -> i32 {
-        // SAFETY: `state` is the vector passed below, alive for the whole enumeration.
-        unsafe { (*(state as *mut Vec<HWND>)).push(hwnd) };
-        1
-    }
-    let mut handles: Vec<HWND> = Vec::new();
-    // SAFETY: the callback only appends to `handles`, which outlives the call.
-    unsafe { EnumWindows(Some(collect), &mut handles as *mut Vec<HWND> as LPARAM) };
-    handles
+fn top_windows() -> Result<Vec<(HWND, TopWindow)>, String> {
+    let handles = enumerate_windows().map_err(|error| format!("cannot list the open windows: {error}"))?;
+    Ok(handles
         .into_iter()
         .map(|hwnd| {
             // SAFETY: plain queries on a window handle (a vanished window just reads as empty).
@@ -596,7 +750,7 @@ fn top_windows() -> Vec<(HWND, TopWindow)> {
             };
             (hwnd, window)
         })
-        .collect()
+        .collect())
 }
 
 /// The executable's full path, when the process lets itself be queried.
@@ -775,17 +929,80 @@ pub fn window_owner_at(at: Point) -> Option<AppIdentity> {
     (!root.is_null()).then(|| target_of(root))
 }
 
-/// The running apps, front to back.
-pub fn list_apps() -> Vec<AppInfo> {
+/// The shell display name for the AppUserModelID stored on a frame (the name Start shows for the
+/// app), or none when the shell does not give one. Every interface is released and every
+/// PROPVARIANT and string the shell allocated is freed before the apartment is left.
+fn frame_app_name(hwnd: HWND) -> Option<String> {
+    use windows::core::{GUID, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{HWND as ComHwnd, PROPERTYKEY};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    use windows::Win32::System::Variant::VT_LPWSTR;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemInKnownFolder, FOLDERID_AppsFolder, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY};
+    /// `PKEY_AppUserModel_ID` (propkey.h): declared here rather than enabling the Enhanced
+    /// Storage bindings for one constant.
+    const AUMID: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5 };
+    /// A string the shell allocated, copied and then freed exactly once.
+    fn take(text: PWSTR) -> Option<String> {
+        // SAFETY: `text` is null or a terminated string from CoTaskMemAlloc, not used afterwards.
+        unsafe {
+            let copied = if text.is_null() { None } else { text.to_string().ok() };
+            CoTaskMemFree(Some(text.0 as *const c_void));
+            copied
+        }
+    }
+    // Declared first so every interface below is released before COM is left.
+    let _apartment = Apartment::join(Apartment::SHELL);
+    // SAFETY: typed shell calls on a window handle and on the interfaces they return; each
+    // HRESULT is checked by the binding, and the PROPVARIANT is cleared once it is read.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(ComHwnd(hwnd)).ok()?;
+        let mut value = store.GetValue(&AUMID).ok()?;
+        let aumid = if value.Anonymous.Anonymous.vt == VT_LPWSTR { PropVariantToStringAlloc(&value).ok() } else { None };
+        let _ = PropVariantClear(&mut value);
+        let aumid = take(aumid?)?;
+        if aumid.trim().is_empty() {
+            return None;
+        }
+        let path = wide(&aumid);
+        let item: IShellItem = SHCreateItemInKnownFolder(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, PCWSTR(path.as_ptr())).ok()?;
+        take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?).filter(|name| !name.trim().is_empty())
+    }
+}
+
+/// The running apps, front to back, or why they cannot be listed (a partial list would read as
+/// apps that are not running).
+pub fn list_apps() -> Result<Vec<AppInfo>, String> {
     let active = frontmost_app().map(|app| app.pid);
-    let windows: Vec<TopWindow> = top_windows().into_iter().map(|(_, window)| window).collect();
-    app_pids(&windows)
-        .into_iter()
-        .map(|pid| {
-            let id = identity(pid);
-            AppInfo { name: id.name, bundle_id: id.bundle_id, active: active == Some(pid) }
-        })
-        .collect()
+    // SAFETY: plain queries.
+    let front_root = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) } as usize;
+    let windows = top_windows()?;
+    let listing: Vec<(TopWindow, bool)> = windows.iter().map(|(hwnd, window)| {
+        let detached = class_name(*hwnd).as_deref() == Some(FRAME_CLASS)
+            && app_pid(*hwnd).is_none() && is_frame_host(&identity(window.pid));
+        (window.clone(), detached)
+    }).collect();
+    let shown = listed_windows(&listing);
+    // A detached frame is only named for listing; it cannot be acted on until restored and
+    // identified. target_of and every blocklist/activation check keep their existing identity.
+    let ids: Vec<(AppIdentity, String)> = shown.iter().map(|&index| {
+        let ((hwnd, _), (window, detached)) = (&windows[index], &listing[index]);
+        let id = identity(window.pid);
+        let name = listed_name(*detached, if *detached { frame_app_name(*hwnd) } else { None },
+            if *detached { Some(window.title.clone()) } else { None }, id.name.clone());
+        (id, name)
+    }).collect();
+    // Frames share the frame host's process: the one in front is told by its window handle.
+    let actives = active_entries(
+        &shown.iter().map(|&index| (listing[index].0.pid, listing[index].1, windows[index].0 as usize)).collect::<Vec<_>>(),
+        active,
+        front_root,
+    );
+    let names = distinct_names(
+        shown.iter().zip(&ids).map(|(&index, (_, name))| (name.clone(), listing[index].1, listing[index].0.title.clone())).collect(),
+    );
+    Ok(ids.into_iter().zip(names).zip(actives).map(|(((id, _), name), active)| AppInfo { name, bundle_id: id.bundle_id, active }).collect())
 }
 
 /// Brings a window to the front. Windows lets only the process that received the last input
@@ -847,9 +1064,9 @@ fn comes_to_front(hwnd: HWND) -> bool {
     in_front()
 }
 
-/// The frontmost app window of `pid`.
+/// The frontmost app window of `pid`; none when the windows cannot be listed.
 fn app_window_of(pid: i32) -> Option<HWND> {
-    top_windows().into_iter().find(|(_, window)| window.pid == pid && window.is_app()).map(|(hwnd, _)| hwnd)
+    top_windows().ok()?.into_iter().find(|(_, window)| window.pid == pid && window.is_app()).map(|(hwnd, _)| hwnd)
 }
 
 /// Brings an app back to the front (after a dialog took the focus).
@@ -962,7 +1179,9 @@ pub fn open_app(name: &str) -> Result<(), String> {
     let request = request(name)?;
     let own = std::process::id() as i32;
     if let Request::Name(wanted) = &request {
-        for (hwnd, _) in top_windows().into_iter().filter(|(_, window)| window.is_app()) {
+        // Without the list, an app already open would be started again: refused instead.
+        let windows = top_windows().map_err(|error| format!("{wanted} was not opened: Gentle Dot {error}."))?;
+        for (hwnd, _) in windows.into_iter().filter(|(_, window)| window.is_app()) {
             // The same identity an action aimed at the window would get (hosted pages, Store apps).
             let id = target_of(hwnd);
             if answers_to(wanted, &id.name, id.bundle_id.as_deref()) {
@@ -1098,7 +1317,7 @@ mod uia {
     };
 }
 
-/// A UI Automation client for one call, on a COM apartment it owns when it had to join one.
+/// A UI Automation client and its thread's COM apartment.
 struct Automation {
     client: uia::IUIAutomation,
     /// Declared after `client` so the client is released before COM is left.
@@ -1133,8 +1352,22 @@ impl Drop for Apartment {
     }
 }
 
+// The client never leaves its thread. It is released before the apartment is uninitialized at
+// thread exit; an existing apartment of a different model remains owned by its original caller.
+// A failed client creation or timeout configuration is cached as None for the thread's life and
+// never retried: that thread's queries all read as unreadable, which stays fail-closed.
+thread_local! {
+    static AUTOMATION: Option<std::rc::Rc<Automation>> = Automation::create().map(std::rc::Rc::new);
+}
+
 impl Automation {
-    fn new() -> Option<Automation> {
+    /// This thread's client: created on its first query and kept for the thread's life (the
+    /// helper serves each request on a thread of its own, so a request's queries share one).
+    fn new() -> Option<std::rc::Rc<Automation>> {
+        AUTOMATION.try_with(Clone::clone).ok().flatten()
+    }
+
+    fn create() -> Option<Automation> {
         let apartment = Apartment::join(Apartment::OBJECTS);
         // SAFETY: creating the system's UI Automation object.
         let client: uia::IUIAutomation =
@@ -1155,7 +1388,8 @@ impl Automation {
         unsafe { self.client.ControlViewWalker().ok()?.GetParentElement(of).ok() }
     }
 
-    /// Whether `of` ends its chain of ancestors: the desktop itself, or a top-level window.
+    /// Whether `of` ends its chain: the desktop or any Window ancestor. A nested Window still
+    /// holds the element, and the risk check reads the pressable element before its ancestors.
     fn ends_chain(&self, of: &uia::IUIAutomationElement) -> bool {
         // SAFETY: calls on live COM objects.
         let root = unsafe { self.client.GetRootElement() }
@@ -1336,6 +1570,229 @@ fn focused_pid() -> Option<i32> {
     (pid > 0).then_some(pid)
 }
 
+/// The frame of the display containing the point, in physical pixels.
+pub fn display_frame_at(at: Point) -> Option<Frame> {
+    monitor_at(at).map(|m| Frame { x: f64::from(m.x), y: f64::from(m.y), width: f64::from(m.width), height: f64::from(m.height) })
+}
+
+/// Physical pixels per CSS pixel for this display.
+pub fn display_scale(display: Frame) -> f64 {
+    let center = POINT { x: (display.x + display.width / 2.0) as i32, y: (display.y + display.height / 2.0) as i32 };
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    // SAFETY: valid monitor and out-pointers.
+    let read = unsafe { GetDpiForMonitor(MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    if read == 0 && dpi_x > 0 { f64::from(dpi_x) / 96.0 } else { 1.0 }
+}
+
+/// The focused element's frame, in physical pixels.
+pub fn focused_frame() -> Option<Frame> {
+    let automation = Automation::new()?;
+    // SAFETY: calls on live COM objects.
+    let rect = unsafe { automation.client.GetFocusedElement().ok()?.CurrentBoundingRectangle().ok()? };
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    (width > 0 && height > 0).then(|| Frame { x: f64::from(rect.left), y: f64::from(rect.top), width: f64::from(width), height: f64::from(height) })
+}
+
+/// Prevent activation and capture of the click-through glow. A glow that cannot be kept out of
+/// screenshots is not used: without it no call captures or acts (S5).
+pub fn prepare_overlay(hwnd: *mut c_void) -> Result<(), String> {
+    // These extended styles are written behind tao's back, so tao's cached flags do not have them:
+    // any later tao call that sets window flags on the glow would drop WS_EX_TOOLWINDOW. Nothing
+    // does today; keep it that way, or set them again after such a call.
+    // SAFETY: calls on this process's window.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize);
+    }
+    exclude_from_capture(hwnd).map_err(|error| format!("it would show in computer-control screenshots: {error}"))
+}
+
+/// Show above other windows without activation, or hide.
+pub fn show_overlay(hwnd: *mut c_void, visible: bool) {
+    // SAFETY: calls on this process's window.
+    unsafe {
+        if visible {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else { ShowWindow(hwnd, SW_HIDE); }
+    }
+}
+
+// Main-thread show/hide callers serialize these entries. Keep the original value, including
+// WDA_MONITOR, rather than assuming every window started at WDA_NONE. Showing releases an entry;
+// the owning call's restore phase releases its remainder, including a user-hidden Dot.
+// A newer hide takes ownership without losing the original affinity; delayed older restores
+// cannot release it. Failed dispatch restores affinity directly without showing the window.
+// If native restoration fails, owner None retains the original for the next show (after showing)
+// or hide (adopt, never read the still-excluded value). Logical keys bound this to one record
+// per Dot/panel for the process lifetime, never per recyclable HWND or failed call.
+static CALL_AFFINITIES: std::sync::Mutex<Vec<(Option<u64>, (super::working::Part, u32))>> = std::sync::Mutex::new(Vec::new());
+// The Dot and panel are created once and live until process exit. Record their handles on
+// the main thread at creation; worker cleanup must never query Tauri while holding our lock.
+static CALL_DOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static CALL_PANEL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+// An exhaustive match, so a new Part fails to compile here instead of indexing out of bounds.
+fn call_slot(part: super::working::Part) -> &'static std::sync::OnceLock<usize> {
+    match part {
+        super::working::Part::Dot => &CALL_DOT,
+        super::working::Part::Panel => &CALL_PANEL,
+    }
+}
+
+// Strict on purpose: ignoring a second creation would keep the old handle, so calls would hide
+// and exclude a window that no longer exists while the new one stays in screenshots.
+pub fn record_call_window(part: super::working::Part, hwnd: HWND) {
+    call_slot(part).set(hwnd as usize).expect("call window is created only once");
+}
+
+fn call_window(part: super::working::Part) -> Option<usize> {
+    call_slot(part).get().copied()
+}
+
+fn call_handles() -> super::capture_order::CallHandles {
+    super::capture_order::CallHandles {
+        dot: call_window(super::working::Part::Dot),
+        panel: call_window(super::working::Part::Panel),
+    }
+}
+
+/// Exclude before hiding. If exclusion fails, still hide, then put this window back and fail
+/// preparation: Working has not yet recorded it as hidden and cannot restore it on that error.
+/// The failed call therefore never reaches capture, and no persistent failure poisons later calls.
+pub fn hide_for_call(part: super::working::Part, operation: u64) -> Result<(), String> {
+    let hwnd = call_window(part).ok_or_else(|| format!("window {part:?} is missing"))? as HWND;
+    let _change = WindowChange::begin();
+    let mut saved = CALL_AFFINITIES.lock().unwrap_or_else(|error| error.into_inner());
+    let result = super::capture_order::hide(|| {
+        if let Some((owner, _)) = saved.iter_mut().find(|(_, (window, _))| *window == part) {
+            set_capture_excluded(hwnd, true)?;
+            *owner = Some(operation);
+            return Ok(());
+        }
+        let mut previous = 0;
+        // SAFETY: a query on our window with a valid out-pointer.
+        if unsafe { GetWindowDisplayAffinity(hwnd, &mut previous) } == 0 {
+            return Err(format!("cannot read its capture affinity: {}", std::io::Error::last_os_error()));
+        }
+        set_capture_excluded(hwnd, true)?;
+        saved.push((Some(operation), (part, previous)));
+        Ok(())
+    }, || {
+        // SAFETY: a call on this process's window.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+    });
+    drop(saved);
+    if let Err(error) = result {
+        show_without_activating(hwnd);
+        return Err(format!("{OWN_WINDOW_SHOWN} {error}"));
+    }
+    Ok(())
+}
+
+fn restore_call_affinity(hwnd: HWND) {
+    let mut saved = CALL_AFFINITIES.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(index) = super::capture_order::current_window(&saved, hwnd as usize, call_handles()) else { return };
+    let previous = saved[index].1.1;
+    // This function is called only inside the showing WindowChange, after ShowWindow. Restoring
+    // even a nonzero affinity must count as a change, so an overlapping capture cannot be accepted.
+    // SAFETY: a call on this process's window, restoring the value read before the call.
+    if unsafe { SetWindowDisplayAffinity(hwnd, previous) } != 0 {
+        saved.remove(index);
+    } else {
+        eprintln!("gentle-dot: a window may stay out of screenshots: {}", std::io::Error::last_os_error());
+    }
+}
+
+/// End the serialized call's affinity ownership after its eligible windows have been shown.
+/// Remaining windows were left hidden by the user (or their show/affinity restore failed).
+/// Read the recorded handles only; native failures retain ownerless recovery values.
+pub fn finish_call_affinities(operation: u64) {
+    let _change = WindowChange::begin();
+    let mut saved = CALL_AFFINITIES.lock().unwrap_or_else(|error| error.into_inner());
+    super::capture_order::release(&mut saved, operation, |(part, previous)| {
+        let Some(hwnd) = call_window(part) else { return true };
+        // SAFETY: the current handle of our logical window. This API requires process
+        // ownership, not the window's thread, so dispatch failure can restore it directly.
+        let restored = unsafe { SetWindowDisplayAffinity(hwnd as HWND, previous) } != 0;
+        if !restored {
+            eprintln!("gentle-dot: a window may stay out of screenshots: {}", std::io::Error::last_os_error());
+        }
+        restored
+    });
+}
+
+/// Main-thread dispatch failed: leave windows hidden but restore their original affinity
+/// inside WindowChange. The owner filter protects a newer hide; failures keep recovery values.
+pub fn abandon_call_affinities(operation: u64) {
+    finish_call_affinities(operation);
+}
+
+pub fn show_without_activating(hwnd: *mut c_void) {
+    let _change = WindowChange::begin();
+    super::capture_order::show(|| {
+        // SAFETY: a call on this process's window.
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    }, || restore_call_affinity(hwnd));
+}
+
+pub fn hide_window(hwnd: *mut c_void) {
+    let _change = WindowChange::begin();
+    // SAFETY: a call on this process's window.
+    unsafe { ShowWindow(hwnd, SW_HIDE) };
+}
+
+pub fn show_window(hwnd: *mut c_void) {
+    let _change = WindowChange::begin();
+    super::capture_order::show(|| {
+        // SAFETY: a call on this process's window.
+        unsafe { ShowWindow(hwnd, SW_SHOW) };
+    }, || restore_call_affinity(hwnd));
+}
+
+/// Move the glow over a display without activating it.
+pub fn cover(hwnd: *mut c_void, display: Frame) {
+    // SAFETY: a call on this process's window.
+    unsafe { SetWindowPos(hwnd, HWND_TOPMOST, display.x as i32, display.y as i32, display.width as i32, display.height as i32, SWP_NOACTIVATE); }
+}
+
+/// The first build that can leave a window out of captures (`WDA_EXCLUDEFROMCAPTURE`): Windows
+/// 10 version 2004.
+const CAPTURE_EXCLUSION_BUILD: u32 = 19041;
+
+/// This system's build number. The registry says it as it is; `GetVersionEx` answers what the
+/// app's manifest names.
+fn windows_build() -> Option<u32> {
+    let key = wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let value = wide("CurrentBuildNumber");
+    let mut buffer = vec![0u16; 64];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: the buffer's size in bytes is passed and updated.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, null_mut(),
+            buffer.as_mut_ptr() as *mut c_void, &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let units = &buffer[..(bytes as usize / 2).min(buffer.len())];
+    String::from_utf16_lossy(units).trim_end_matches('\0').trim().parse().ok()
+}
+
+/// Why screenshots cannot leave Gentle Dot's windows out, or `None` when they can. A build that
+/// cannot be read counts as unable too: before Windows 10 version 2004 the exclusion does not
+/// fail, it just leaves a black box (`WDA_MONITOR`), so a failed exclusion cannot be relied on to
+/// say so.
+fn capture_exclusion_unsupported(build: Option<u32>) -> Option<ScreenshotsUnsupported> {
+    match build {
+        None => Some(ScreenshotsUnsupported::UnknownVersion),
+        Some(build) if build < CAPTURE_EXCLUSION_BUILD => Some(ScreenshotsUnsupported::TooOld),
+        Some(_) => None,
+    }
+}
+
 /// The Windows desktop the helper drives.
 pub struct WinDesktop;
 
@@ -1345,8 +1802,15 @@ impl super::Desktop for WinDesktop {
     }
 
     fn permissions(&self) -> super::Permissions {
-        // Windows asks for no permission to send input or take screenshots.
-        super::Permissions { accessibility: true, screen_recording: true, screenshots_supported: true }
+        // Windows asks for no permission to send input or take screenshots; leaving Gentle Dot's
+        // windows out of them needs a recent enough build.
+        let screenshots_unsupported = capture_exclusion_unsupported(windows_build());
+        super::Permissions {
+            accessibility: true,
+            screen_recording: true,
+            screenshots_supported: screenshots_unsupported.is_none(),
+            screenshots_unsupported,
+        }
     }
 
     fn capture(&self) -> Result<Capture, String> {
@@ -1362,7 +1826,7 @@ impl super::Desktop for WinDesktop {
     }
 
     fn list_apps(&self) -> Result<Vec<AppInfo>, String> {
-        Ok(list_apps())
+        list_apps()
     }
 
     fn open_app(&self, name: &str) -> Result<(), String> {
@@ -1398,6 +1862,21 @@ impl super::Desktop for WinDesktop {
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "interactive Windows desktop: minimize Settings before running"]
+    fn detached_settings_is_still_an_unidentified_refused_target() {
+        let (hwnd, _) = top_windows().unwrap().into_iter().find(|(hwnd, window)| {
+            window.is_app() && class_name(*hwnd).as_deref() == Some(FRAME_CLASS)
+                && app_pid(*hwnd).is_none() && is_frame_host(&identity(window.pid))
+                && listed_name(true, frame_app_name(*hwnd), Some(window.title.clone()), String::new())
+                    .eq_ignore_ascii_case("Settings")
+        }).expect("minimize Settings in an English Windows session first");
+        let target = target_of(hwnd);
+        assert_eq!(target.name, UNIDENTIFIED);
+        assert!(target.bundle_id.is_none());
+        assert!(blocked_reason(&target, std::process::id() as i32).is_some());
+    }
+
     fn per_monitor_aware() {
         use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
         // SAFETY: plain call; the app itself is already per-monitor aware.
@@ -1410,6 +1889,7 @@ mod tests {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
         let notepads = || -> Vec<usize> {
             top_windows()
+                .expect("the windows are listed")
                 .into_iter()
                 .filter(|(hwnd, window)| {
                     window.is_app() && target_of(*hwnd).bundle_id.as_deref().is_some_and(|exe| exe.eq_ignore_ascii_case("Notepad.exe"))
@@ -1460,6 +1940,13 @@ mod tests {
     /// T48: a bare name never resolves through PATH, so shell tools in System32 are not opened by
     /// name (`cmd.exe` and `curl.exe` are in System32, which is in PATH, and neither is in App
     /// Paths). No shortcut is passed, so only App Paths could answer.
+    #[test]
+    fn a_window_listing_failure_without_an_error_code_says_so() {
+        assert_eq!(enumeration_failure(std::io::Error::from_raw_os_error(0)), "EnumWindows failed without an error code");
+        let denied = std::io::Error::from_raw_os_error(5);
+        assert_eq!(enumeration_failure(denied), std::io::Error::from_raw_os_error(5).to_string());
+    }
+
     #[test]
     fn a_bare_name_is_not_resolved_through_path() {
         for name in ["cmd", "curl", "certutil"] {
@@ -1521,7 +2008,105 @@ mod tests {
         let ghost = AppIdentity { pid: i32::MAX, bundle_id: None, name: "Ghost".into() };
         assert_eq!(desktop.keyboard_refusal(&ghost), keyboard_refusal(&ghost));
         let permissions = desktop.permissions();
-        assert!(permissions.accessibility && permissions.screen_recording && permissions.screenshots_supported);
+        assert!(permissions.accessibility && permissions.screen_recording);
+        assert_eq!(permissions.screenshots_unsupported, capture_exclusion_unsupported(windows_build()));
+        assert_eq!(permissions.screenshots_supported, permissions.screenshots_unsupported.is_none());
+    }
+
+    /// The machine's own answer follows its build, so the test holds before 2004 too.
+    #[test]
+    fn screenshots_need_windows_10_2004() {
+        assert_eq!(capture_exclusion_unsupported(Some(19040)), Some(ScreenshotsUnsupported::TooOld));
+        assert_eq!(capture_exclusion_unsupported(Some(19041)), None);
+        assert_eq!(capture_exclusion_unsupported(Some(26100)), None);
+        assert_eq!(
+            capture_exclusion_unsupported(None),
+            Some(ScreenshotsUnsupported::UnknownVersion),
+            "an unreadable build is not trusted, nor called too old"
+        );
+        let build = windows_build().expect("the build number is readable");
+        use super::super::Desktop;
+        let permissions = WinDesktop.permissions();
+        assert_eq!(permissions.screenshots_supported, build >= CAPTURE_EXCLUSION_BUILD, "{build}");
+        let too_old = (build < CAPTURE_EXCLUSION_BUILD).then_some(ScreenshotsUnsupported::TooOld);
+        assert_eq!(permissions.screenshots_unsupported, too_old, "{build}");
+    }
+
+    /// Windows that could not be listed may include ours: the capture is not clean. Nothing
+    /// visible is.
+    #[test]
+    fn unlisted_windows_are_not_excluded() {
+        assert!(!every_window_excluded(Err("cannot list its windows".into())));
+        assert!(every_window_excluded(Ok(Vec::new())));
+        assert!(!every_window_excluded(Ok(vec![null_mut()])));
+    }
+
+    /// The message CC8 quotes to the agent.
+    #[test]
+    fn a_capture_our_window_could_show_in_says_so() {
+        assert_eq!(OWN_WINDOW_SHOWN, "Gentle Dot's window could show in the screenshot, so it was not taken. Take another.");
+    }
+
+    /// A window of this process shown and not excluded is left out of a capture, then shows in
+    /// screenshots again: the capture puts back what it changed (#163 finding 3, CC8 review).
+    #[test]
+    #[ignore = "interactive Windows desktop: run in the user's own session"]
+    fn a_capture_puts_our_windows_back_as_it_found_them() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+        per_monitor_aware();
+        let class = wide("STATIC");
+        let title = wide("Gentle Dot capture test");
+        // SAFETY: a plain window of this test process, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 300, 200, null_mut(), null_mut(), null_mut(), null_mut())
+        };
+        assert!(!hwnd.is_null());
+        assert!(!is_excluded(hwnd));
+        let shot = capture();
+        let excluded_after = is_excluded(hwnd);
+        // SAFETY: the window created above.
+        unsafe { DestroyWindow(hwnd) };
+        shot.expect("a screenshot");
+        assert!(!excluded_after, "the capture put the window's affinity back");
+    }
+
+    /// A capture overlapping a change of our windows in any way is not returned: one under way
+    /// when it starts stops it, and one that begins or ends before it ends moves the count. Every
+    /// route counts: letting a window show again (even a failed attempt), a capture's own restore,
+    /// showing and hiding. One test: all use the same counters.
+    #[test]
+    fn captures_notice_windows_changed_meanwhile() {
+        // Under way when the capture starts.
+        let change = WindowChange::begin();
+        assert_eq!(capture_baseline(), Err(OWN_WINDOW_BUSY.to_string()));
+        drop(change);
+        // Begins and ends within the capture.
+        let baseline = capture_baseline().expect("nothing under way");
+        drop(WindowChange::begin());
+        assert!(!unchanged_since(baseline));
+        // Begins within the capture, still under way when it ends.
+        let baseline = capture_baseline().expect("nothing under way");
+        let change = WindowChange::begin();
+        assert!(!unchanged_since(baseline));
+        drop(change);
+        // Every route is a whole change.
+        let routes: [(&str, &dyn Fn()); 5] = [
+            ("let show again", &|| { let _ = set_capture_excluded(null_mut(), false); }),
+            ("restored after a capture", &|| restore_affinity(&[(null_mut(), WDA_NONE)])),
+            ("shown", &|| show_window(null_mut())),
+            ("shown without activation", &|| show_without_activating(null_mut())),
+            ("hidden", &|| hide_window(null_mut())),
+        ];
+        for (what, route) in routes {
+            let baseline = capture_baseline().expect("nothing under way");
+            route();
+            assert!(!unchanged_since(baseline), "{what}");
+            assert!(capture_baseline().is_ok(), "{what} ended");
+        }
+        // Excluding a window is not a change a capture must see.
+        let baseline = capture_baseline().expect("nothing under way");
+        let _ = set_capture_excluded(null_mut(), true);
+        assert!(unchanged_since(baseline));
     }
 
     #[test]

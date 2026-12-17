@@ -1,9 +1,11 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { loadMemory, type MemoryMode, saveMemory } from "../memory.ts";
 import {
 	formatShortcut,
 	isMac,
+	isWindows,
 	loadShortcut,
 	recordKey,
 	type ShortcutInfo,
@@ -57,13 +59,8 @@ async function wakeWordStatus(): Promise<WakeWord> {
 	}
 }
 
-function wakeWordReason(error: unknown): string {
-	if (typeof error === "string" && error) return error;
-	if (error instanceof Error && error.message) return error.message;
-	return "Gentle Dot could not change the wake word.";
-}
 
-/** The desktop panel's settings (S33.1); for now, the shortcut that opens the panel. */
+/** The desktop panel's settings (S33.1): the panel shortcut, the memory mode, and the voice language. */
 export function SettingsPanel({ close }: { close: () => void }) {
 	const [language, setLanguage] = useState(() => voiceLanguage() ?? "");
 	const [wake, setWake] = useState<WakeWord | undefined>(undefined);
@@ -79,7 +76,7 @@ export function SettingsPanel({ close }: { close: () => void }) {
 			const status = await invoke<Partial<WakeWord>>("wake_phrase_set", { phrase });
 			if (live.current) setWake({ ...(status as WakeWord) });
 		} catch (error) {
-			if (live.current) setWakeError(wakeWordReason(error));
+			if (live.current) setWakeError(reasonOf(error, "Gentle Dot could not change the wake word."));
 		}
 	}, [phrase]);
 	const [info, setInfo] = useState<ShortcutInfo | undefined>(undefined);
@@ -88,6 +85,11 @@ export function SettingsPanel({ close }: { close: () => void }) {
 	const [input, setInput] = useState<VoiceInputOptions | undefined>(undefined);
 	const [inputLoadFailed, setInputLoadFailed] = useState(false);
 	const [inputStatus, setInputStatus] = useState<SaveStatus>({ kind: "idle" });
+	const [memory, setMemory] = useState<MemoryMode | undefined>(undefined);
+	const [memoryInvalid, setMemoryInvalid] = useState<string | undefined>(undefined);
+	const [memoryFailed, setMemoryFailed] = useState(false);
+	const [memoryApplying, setMemoryApplying] = useState(false);
+	const [memoryReason, setMemoryReason] = useState<string | undefined>(undefined);
 	const live = useRef(true);
 	const prompt = useRef<HTMLSpanElement>(null);
 
@@ -119,6 +121,16 @@ export function SettingsPanel({ close }: { close: () => void }) {
 		}).then((stop) => {
 			stopDevices = stop;
 		});
+		loadMemory().then(
+			(found) => {
+				if (!live.current) return;
+				setMemory(found.memory ?? undefined);
+				setMemoryInvalid(found.error);
+			},
+			() => {
+				if (live.current) setMemoryFailed(true);
+			},
+		);
 		return () => {
 			live.current = false;
 			stopDevices?.();
@@ -176,7 +188,25 @@ export function SettingsPanel({ close }: { close: () => void }) {
 				setWakeError(undefined);
 			},
 			(error: unknown) => {
-				if (live.current) setWakeError(wakeWordReason(error));
+				if (live.current) setWakeError(reasonOf(error, "Gentle Dot could not change the wake word."));
+			},
+		);
+	}, []);
+
+	const applyMemory = useCallback((next: MemoryMode) => {
+		setMemoryApplying(true);
+		setMemoryReason(undefined);
+		saveMemory(next).then(
+			(saved) => {
+				if (!live.current) return;
+				setMemory(saved);
+				setMemoryInvalid(undefined);
+				setMemoryApplying(false);
+			},
+			(error: unknown) => {
+				if (!live.current) return;
+				setMemoryReason(reasonOf(error, "Gentle Dot could not change the memory setting."));
+				setMemoryApplying(false);
 			},
 		);
 	}, []);
@@ -328,8 +358,53 @@ export function SettingsPanel({ close }: { close: () => void }) {
 				) : null}
 			</section>
 
-			<section className="provider-section" aria-labelledby="settings-voice-language">
-				<h3 id="settings-voice-language">Voice language</h3>
+			<section className="provider-section" aria-labelledby="settings-memory">
+				<h3 id="settings-memory">Memory</h3>
+				<p className="muted">
+					Turn this on to give the assistant a memory of its own instead of yours: it starts empty and never
+					reads or writes your Engram.
+				</p>
+				{memoryFailed ? (
+					<p className="settings-error" role="alert">
+						Gentle Dot could not read the memory setting.
+					</p>
+				) : null}
+				{memoryInvalid ? (
+					<>
+						<p className="settings-error" role="alert">
+							{memoryInvalid}. The assistant is not running until this is fixed: set memory to "shared" or
+							"private" in config.json, or choose one here.
+						</p>
+						<div className="shortcut-row">
+							<button type="button" disabled={memoryApplying} onClick={() => applyMemory("shared")}>
+								Use shared memory
+							</button>
+							<button type="button" disabled={memoryApplying} onClick={() => applyMemory("private")}>
+								Use private memory
+							</button>
+						</div>
+					</>
+				) : (
+					<label className="shortcut-row">
+						<input
+							type="checkbox"
+							role="switch"
+							aria-checked={memory === "private"}
+							checked={memory === "private"}
+							disabled={memory === undefined || memoryApplying}
+							onChange={(event) => applyMemory(event.target.checked ? "private" : "shared")}
+						/>
+						<span>Private memory</span>
+					</label>
+				)}
+				{memoryReason ? (
+					<p className="settings-error" role="alert">
+						{memoryReason}
+					</p>
+				) : null}
+			</section>
+
+			<section className="provider-section" aria-labelledby="settings-voice-language" hidden={isWindows()}>				<h3 id="settings-voice-language">Voice language</h3>
 				<p className="muted">
 					The language the app listens in and reads answers aloud in. The local voice model detects it by
 					itself.
