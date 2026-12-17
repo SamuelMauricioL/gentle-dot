@@ -128,8 +128,31 @@ fn options(devices: Enumerate, stored: &Mutex<Option<StoredInput>>) -> InputOpti
 
 /// The choice in `config.json`, read once at startup, and the file it is written back to.
 fn stored_input() -> (PathBuf, Option<StoredInput>) {
-    let config = config::load_config();
-    (config.data_dir.join("config.json"), config.voice_input)
+    stored_input_from(config::load_config())
+}
+
+/// With no data dir there is nowhere to read the choice from and nowhere to write it to, so the
+/// reason is logged and the system default input is followed instead of panicking (W22).
+fn stored_input_from(loaded: Result<DesktopConfig, String>) -> (PathBuf, Option<StoredInput>) {
+    match loaded {
+        Ok(config) => (config.data_dir.join("config.json"), config.voice_input),
+        Err(error) => {
+            eprintln!("gentle-dot: {error}");
+            (PathBuf::new(), None)
+        }
+    }
+}
+
+/// The config `start()` runs on: a config that cannot be loaded is logged with its reason and the
+/// voice engine keeps its defaults, so the voice side never panics on a missing data dir (W22).
+fn startup_config(loaded: Result<DesktopConfig, String>) -> DesktopConfig {
+    match loaded {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("gentle-dot: {error}");
+            config::parse_config(PathBuf::new(), None, |_| None)
+        }
+    }
 }
 
 /// The `voice_input_options` reply: `{devices, chosen, default}`, the two choices as UIDs.
@@ -1139,7 +1162,7 @@ pub fn start(app: &AppHandle) -> (VoiceInput, VoiceModel) {
     let loader: Loader = Arc::new(parakeet::load);
     let local = Arc::new(Parakeet::new(locate.clone(), loader));
     let mut input = platform_input(local.clone());
-    let config = crate::config::load_config();
+    let config = startup_config(crate::config::load_config());
     let panel = app.clone();
     let target = EventTarget::webview_window(crate::shell::PANEL);
     let panel_events: Events = Arc::new(move |event: VoiceEvent| {
@@ -2033,6 +2056,32 @@ mod tests {
         for command in COMMANDS {
             assert!(handlers.contains(&format!("voice::{command}")), "{command} is not in generate_handler");
         }
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_loaded_starts_on_the_defaults_and_does_not_panic() {
+        let started = startup_config(Err(crate::config::NO_HOME.to_string()));
+        assert_eq!(started.data_dir, PathBuf::new());
+        assert_eq!(started.voice_input, None);
+        assert!(!started.wake_word);
+        assert_eq!(started.wake_phrase, crate::config::DEFAULT_WAKE_PHRASE);
+        assert_eq!(started.memory, Ok(crate::config::MemoryMode::DEFAULT));
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_loaded_keeps_no_file_to_write_the_microphone_to() {
+        assert_eq!(stored_input_from(Err(crate::config::NO_HOME.to_string())), (PathBuf::new(), None));
+    }
+
+    #[test]
+    fn a_loaded_config_answers_its_config_file_and_stored_microphone() {
+        let stored = StoredInput { uid: "mic-1".into(), name: "Built-in".into() };
+        let mut loaded = config(PathBuf::from("/nowhere/gentle-dot"));
+        loaded.voice_input = Some(stored.clone());
+        assert_eq!(
+            stored_input_from(Ok(loaded)),
+            (PathBuf::from("/nowhere/gentle-dot/config.json"), Some(stored))
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@
 
 use super::format::{Converter, MixFormat, WAVEFORMATEX_BYTES};
 use super::open_error;
-use crate::voice::capture_thread::{failed_to_start, launch, pump, Ready};
-use crate::voice::{Authorization, Microphone, Sink, Stream, VoiceError};
+use crate::voice::capture_thread::{failed_to_start, launch, pump, CaptureIo, Ready};
+use crate::voice::{Authorization, Microphone, SinkSlot, Stream, VoiceError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,8 +33,9 @@ impl Microphone for WindowsMicrophone {
         Authorization::Authorized
     }
 
-    fn open(&self, sink: Sink) -> Result<Box<dyn Stream>, VoiceError> {
-        let stream = launch(move |closed, ready| capture(sink, closed, ready), OPEN_WAIT)?;
+    // Windows keeps the system default input: the endpoint is named by the system, not by UID (S7).
+    fn open(&self, _device: Option<&str>, slot: SinkSlot) -> Result<Box<dyn Stream>, VoiceError> {
+        let stream = launch(slot, move |closed, ready, io| capture(io, closed, ready), OPEN_WAIT)?;
         Ok(Box::new(stream))
     }
 }
@@ -105,7 +106,7 @@ impl Drop for LiveCapture {
 
 /// The capture thread: starts the default capture endpoint, says whether that worked, then
 /// delivers packets until the stream is closed or the device fails.
-fn capture(sink: Sink, closed: Arc<AtomicBool>, ready: Ready) {
+fn capture(io: CaptureIo, closed: Arc<AtomicBool>, ready: Ready) {
     #[cfg(test)]
     let _live = LiveCapture::new();
     // MTA: this thread pumps no window messages, which an STA needs, and the WASAPI interfaces
@@ -134,7 +135,7 @@ fn capture(sink: Sink, closed: Arc<AtomicBool>, ready: Ready) {
             || unsafe { capture.GetNextPacketSize() },
             || read_packet(&capture, format, &mut converter),
             &closed,
-            |samples| sink.audio(samples),
+            |samples| io.deliver(samples),
             POLL,
         )
     };
@@ -144,7 +145,7 @@ fn capture(sink: Sink, closed: Arc<AtomicBool>, ready: Ready) {
     }
     // The device went away or failed while recording; a close is not a failure.
     if result.is_err() && !closed.load(Ordering::SeqCst) {
-        sink.failed(&VoiceError::Interrupted.to_string());
+        io.failed(&VoiceError::Interrupted.to_string());
     }
 }
 
@@ -222,7 +223,7 @@ mod tests {
         let voice = Voice::new(Arc::new(WindowsMicrophone), recognizer.clone(), Arc::new(FakeClock(AtomicU64::new(0))));
         for round in 0..2 {
             let started = Instant::now();
-            voice.start(None, Recorder::default().events()).unwrap();
+            voice.start(None, None, Recorder::default().events()).unwrap();
             while recognizer.log.lock().unwrap().fed.len() < 8_000 {
                 assert!(started.elapsed() < Duration::from_secs(5), "round {round}: half a second of audio arrives");
                 std::thread::sleep(Duration::from_millis(10));
@@ -238,7 +239,7 @@ mod tests {
         }
         // Shared mode allows overlapping clients, so reopening shows the device still works, not
         // that the first capture let go; the joined thread and `cancel_ends_the_capture_thread` do.
-        voice.start(None, Recorder::default().events()).unwrap();
+        voice.start(None, None, Recorder::default().events()).unwrap();
         voice.cancel().unwrap();
     }
 
@@ -251,7 +252,7 @@ mod tests {
         let voice = Voice::new(Arc::new(WindowsMicrophone), recognizer, Arc::new(FakeClock(AtomicU64::new(0))));
         let threads = || CAPTURE_THREADS.load(Ordering::SeqCst);
         let before = threads();
-        voice.start(None, Recorder::default().events()).unwrap();
+        voice.start(None, None, Recorder::default().events()).unwrap();
         assert_eq!(threads(), before + 1, "one capture thread while recording");
         voice.cancel().unwrap();
         assert_eq!(threads(), before, "cancel waits for the capture thread to end");

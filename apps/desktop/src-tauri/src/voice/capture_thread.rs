@@ -3,14 +3,47 @@
 //! so it is compiled on every platform and its tests run on all of them; the Windows
 //! microphone (`wasapi`) is what uses it.
 
-use super::{Stream, VoiceError};
-use std::sync::atomic::{AtomicBool, Ordering};
+use super::{AudioSink, SinkSlot, Stream, VoiceError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Where the capture thread says whether the device started.
 pub(crate) type Ready = mpsc::Sender<Result<(), VoiceError>>;
+
+/// What the capture thread shares with the stream: the sink slot it delivers to and the count of
+/// buffers the device has delivered, whoever owns it (T9).
+#[derive(Clone)]
+pub(crate) struct CaptureIo {
+    slot: SinkSlot,
+    frames: Arc<AtomicU64>,
+}
+
+impl CaptureIo {
+    pub(crate) fn new(slot: SinkSlot) -> Self {
+        CaptureIo { slot, frames: Arc::new(AtomicU64::new(0)) }
+    }
+
+    /// One buffer from the device: counts it whether or not a sink is attached, then delivers it to
+    /// whichever sink the slot holds right now. The slot is cloned and released before any work,
+    /// so a swap on another thread never waits for the audio thread.
+    pub(crate) fn deliver(&self, samples: &[f32]) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        let sink = self.slot.read().ok().and_then(|slot| slot.clone());
+        if let Some(sink) = sink {
+            sink.audio(samples);
+        }
+    }
+
+    /// The device failed or went away: reported through whoever owns the capture at that moment.
+    pub(crate) fn failed(&self, message: &str) {
+        let sink = self.slot.read().ok().and_then(|slot| slot.clone());
+        if let Some(sink) = sink {
+            sink.failed(message);
+        }
+    }
+}
 
 pub(crate) fn failed_to_start(error: impl std::fmt::Display) -> VoiceError {
     VoiceError::Failed(format!("The microphone could not start: {error}"))
@@ -22,17 +55,20 @@ pub(crate) fn failed_to_start(error: impl std::fmt::Display) -> VoiceError {
 /// thread, once the device returns, finds nobody waiting, stops the device, and ends without
 /// capturing.
 pub(crate) fn launch(
-    run: impl FnOnce(Arc<AtomicBool>, Ready) + Send + 'static,
+    slot: SinkSlot,
+    run: impl FnOnce(Arc<AtomicBool>, Ready, CaptureIo) + Send + 'static,
     wait: Duration,
 ) -> Result<CaptureStream, VoiceError> {
     let closed = Arc::new(AtomicBool::new(false));
     let (ready, started) = mpsc::channel();
     let flag = closed.clone();
+    let io = CaptureIo::new(slot);
+    let thread_io = io.clone();
     let thread = std::thread::Builder::new()
         .name("voice-capture".into())
-        .spawn(move || run(flag, ready))
+        .spawn(move || run(flag, ready, thread_io))
         .map_err(failed_to_start)?;
-    let mut stream = CaptureStream { closed, thread: Some(thread) };
+    let mut stream = CaptureStream { closed, thread: Some(thread), io };
     match started.recv_timeout(wait) {
         Ok(Ok(())) => Ok(stream),
         Ok(Err(error)) => {
@@ -74,6 +110,7 @@ pub(crate) fn pump<E>(
 pub(crate) struct CaptureStream {
     closed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    io: CaptureIo,
 }
 
 impl Stream for CaptureStream {
@@ -87,6 +124,18 @@ impl Stream for CaptureStream {
             }
         }
     }
+
+    fn select(&mut self, sink: Option<AudioSink>) {
+        // A poisoned lock would leave the capture thread reading an older sink, which is still
+        // better than a panic on the swap: the stale sink filters itself by its own id.
+        if let Ok(mut slot) = self.io.slot.write() {
+            *slot = sink;
+        }
+    }
+
+    fn frames(&self) -> u64 {
+        self.io.frames.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for CaptureStream {
@@ -98,6 +147,8 @@ impl Drop for CaptureStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::{AudioSink, Listener, SinkSlot};
+    use std::sync::Mutex;
     use std::time::Instant;
 
     #[test]
@@ -136,7 +187,8 @@ mod tests {
         let (outcome, observed) = mpsc::channel();
         let started = Instant::now();
         let result = launch(
-            move |closed, ready| {
+            SinkSlot::default(),
+            move |closed, ready, _| {
                 // The device is still activating when the wait runs out.
                 std::thread::sleep(Duration::from_millis(600));
                 let nobody_waiting = ready.send(Ok(())).is_err();
@@ -161,7 +213,8 @@ mod tests {
         let ended = Arc::new(AtomicBool::new(false));
         let flag = ended.clone();
         let result = launch(
-            move |_, ready| {
+            SinkSlot::default(),
+            move |_, ready, _| {
                 let _ = ready.send(Err(VoiceError::NoMicrophone));
                 std::thread::sleep(Duration::from_millis(50));
                 flag.store(true, Ordering::SeqCst);
@@ -178,7 +231,8 @@ mod tests {
             let ended = Arc::new(AtomicBool::new(false));
             let flag = ended.clone();
             let mut stream = launch(
-                move |closed, ready| {
+                SinkSlot::default(),
+                move |closed, ready, _| {
                     let _ = ready.send(Ok(()));
                     while !closed.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(5));
@@ -206,7 +260,8 @@ mod tests {
         let (hand_over, stream_arrives) = mpsc::channel::<CaptureStream>();
         let (closed_itself, observed) = mpsc::channel();
         let stream = launch(
-            move |closed, ready| {
+            SinkSlot::default(),
+            move |closed, ready, _| {
                 let _ = ready.send(Ok(()));
                 let Ok(mut stream) = stream_arrives.recv() else { return };
                 stream.close();
@@ -227,5 +282,57 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected),
             "the capture thread ended"
         );
+    }
+
+    /// The trait contract the machine relies on (T9): the capture thread keeps counting buffers
+    /// while no sink owns it, and `select` is what changes where the next buffer goes without
+    /// reopening the device.
+    #[test]
+    fn a_capture_delivers_to_the_selected_sink_and_counts_frames_without_one() {
+        let heard = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let heard_by_sink = heard.clone();
+        let listener: Listener = Arc::new(move |samples: &[f32]| heard_by_sink.lock().unwrap().extend_from_slice(samples));
+        let mut stream = launch(
+            SinkSlot::default(),
+            move |closed, ready, io| {
+                let _ = ready.send(Ok(()));
+                while !closed.load(Ordering::SeqCst) {
+                    io.deliver(&[0.5; 160]);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stream.frames() < 3 {
+            assert!(Instant::now() < deadline, "frames are counted with no sink attached");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(heard.lock().unwrap().is_empty(), "nothing is delivered while the slot is empty");
+        stream.select(Some(AudioSink::Listener(listener)));
+        while heard.lock().unwrap().len() < 160 {
+            assert!(Instant::now() < deadline, "the selected sink hears the capture");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stream.select(None);
+        let before = stream.frames();
+        while stream.frames() <= before {
+            assert!(Instant::now() < deadline, "frames keep counting after the sink is detached");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let once_heard = heard.lock().unwrap().len();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(heard.lock().unwrap().len(), once_heard, "no sink means no delivery");
+        stream.close();
+    }
+
+    #[test]
+    fn a_detached_capture_still_counts_the_buffers_it_receives() {
+        let slots = SinkSlot::default();
+        let io = CaptureIo::new(slots);
+        io.deliver(&[0.25; 160]);
+        io.deliver(&[0.25; 160]);
+        assert_eq!(io.frames.load(Ordering::Relaxed), 2, "a buffer counts whether or not anyone listens");
     }
 }
