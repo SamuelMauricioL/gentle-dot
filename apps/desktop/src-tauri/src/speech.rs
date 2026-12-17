@@ -165,6 +165,19 @@ fn pick_voice(voices: &[(String, String)], locale: &str) -> Option<String> {
     pick_voice_in(PREFERRED, voices, locale)
 }
 
+/// A preferred name matches a plain voice or one macOS lists with its region in the name,
+/// as in `Mónica (Spanish (Spain))`.
+fn preferred_name_matches(voice: &str, wanted: &str) -> bool {
+    let voice = voice.to_lowercase();
+    let wanted = wanted.to_lowercase();
+    if voice == wanted {
+        return true;
+    }
+    voice
+        .strip_prefix(&wanted)
+        .is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('('))
+}
+
 /// `pick_voice` with the table passed in, so a test can prove a row it does not ship with is
 /// honoured.
 fn pick_voice_in(preferred: &[(&str, &[&str])], voices: &[(String, String)], locale: &str) -> Option<String> {
@@ -187,7 +200,7 @@ fn pick_voice_in(preferred: &[(&str, &[&str])], voices: &[(String, String)], loc
     for wanted_name in names {
         if let Some((name, _)) = same_language
             .iter()
-            .find(|(voice, voice_locale)| voice.eq_ignore_ascii_case(wanted_name) && in_region(voice, voice_locale))
+            .find(|(voice, voice_locale)| preferred_name_matches(voice, wanted_name) && in_region(voice, voice_locale))
         {
             return Some(name.clone());
         }
@@ -201,7 +214,7 @@ fn pick_voice_in(preferred: &[(&str, &[&str])], voices: &[(String, String)], loc
     for wanted_name in names {
         if let Some((name, _)) = same_language
             .iter()
-            .find(|(voice, _)| voice.eq_ignore_ascii_case(wanted_name))
+            .find(|(voice, _)| preferred_name_matches(voice, wanted_name))
         {
             return Some(name.clone());
         }
@@ -255,6 +268,25 @@ Mónica              es_ES    # ¡Hola! Me llamo Mónica.\n",
         let voices = parse_voices(LISTING);
         // No `es_AR` is installed, so the language's preferred voice reads it.
         assert_eq!(pick_voice(&voices, "es_AR"), Some("Mónica".to_string()));
+    }
+
+    #[test]
+    fn a_region_voice_whose_name_carries_the_region_still_matches_the_preferred_name() {
+        // macOS lists the Spanish voices with their region in the name, and puts novelty voices
+        // (Eddy, Reed, Rocko) before them for the same locale.
+        let voices = parse_voices(
+            "Eddy (Spanish (Spain)) es_ES    # ¡Hola! Me llamo Eddy.\n\
+Mónica (Spanish (Spain)) es_ES    # ¡Hola! Me llamo Mónica.\n\
+Paulina (Spanish (Mexico)) es_MX    # ¡Hola! Me llamo Paulina.\n",
+        );
+        assert_eq!(
+            pick_voice(&voices, "es_ES"),
+            Some("Mónica (Spanish (Spain))".to_string())
+        );
+        assert_eq!(
+            pick_voice(&voices, "es_MX"),
+            Some("Paulina (Spanish (Mexico))".to_string())
+        );
     }
 
     #[test]
