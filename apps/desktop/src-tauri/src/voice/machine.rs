@@ -185,12 +185,14 @@ impl AutoStop {
         if speech {
             self.speech_ms += chunk_ms;
             self.silence_ms = 0;
-        } else if self.speech_ms >= MIN_SPEECH_MS {
+        } else {
             self.silence_ms += chunk_ms;
         }
+        // A pause after less than a second of speech is a pause, not a sentence: it gets the
+        // no-speech wait instead of hanging until the cap.
         let due = self.heard_ms >= MAX_RECORDING_MS
-            || self.silence_ms >= SILENCE_MS
-            || (self.speech_ms == 0 && self.heard_ms >= NO_SPEECH_MS);
+            || (self.speech_ms >= MIN_SPEECH_MS && self.silence_ms >= SILENCE_MS)
+            || (self.speech_ms < MIN_SPEECH_MS && self.silence_ms >= NO_SPEECH_MS);
         if due && !self.fired {
             self.fired = true;
             return true;
@@ -1286,9 +1288,26 @@ mod tests {
         let rig = granted();
         rig.voice.start_woken(None, None, rig.recorder.events(), rig.listenings.events()).unwrap();
         rig.feed(SPEECH, 900);
-        rig.feed(0.0, 5_000);
+        rig.feed(0.0, 3_990);
         assert!(rig.listenings.settle().is_empty(), "a pause right after the phrase cannot cut the note");
-        assert_eq!(rig.voice.stop().map(|transcript| transcript.text), Ok(String::new()));
+        rig.feed(0.0, 20);
+        assert_eq!(rig.listenings.wait_for(1), vec![ListenEvent::Silent], "four seconds of silence do");
+    }
+
+    #[test]
+    fn a_note_that_heard_less_than_a_second_of_speech_still_ends_after_silence() {
+        // The stuck note: once any speech was counted, neither the silence rule (it wanted a full
+        // second of speech first) nor the no-speech rule (it wanted no speech at all) fired, so a
+        // short or quiet word kept the microphone open until the minute-long cap.
+        let rig = granted();
+        rig.voice.start_woken(None, None, rig.recorder.events(), rig.listenings.events()).unwrap();
+        rig.feed(SPEECH, 400);
+        rig.feed(0.0, 1_500);
+        assert!(rig.listenings.settle().is_empty(), "a short word is not cut like a sentence");
+        rig.feed(0.0, 2_490);
+        assert!(rig.listenings.settle().is_empty(), "the no-speech wait is four seconds in all");
+        rig.feed(0.0, 20);
+        assert_eq!(rig.listenings.wait_for(1), vec![ListenEvent::Silent]);
     }
 
     #[test]
