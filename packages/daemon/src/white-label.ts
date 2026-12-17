@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** Internal names that must never reach the user (docs/design.md §5). */
@@ -47,10 +47,15 @@ export function isBlockedInput(text: string): boolean {
 
 export const IDENTITY_SOURCE = new URL("./identity.md", import.meta.url);
 
-/** Writes the identity prompt to `<dataDir>/identity.md` and returns the agent arguments that load it. */
+/** Writes the identity prompt to `<dataDir>/identity.md` and returns the agent arguments that load it.
+ * The user's own additions live in `<dataDir>/identity.local.md`: the daemon never writes it, so edits
+ * there survive every launch; when it exists it is appended after the shipped template. */
 export function identityArgs(dataDir: string): string[] {
 	mkdirSync(dataDir, { recursive: true });
 	const path = join(dataDir, "identity.md");
 	writeFileSync(path, readFileSync(IDENTITY_SOURCE, "utf8"));
-	return ["--append-system-prompt", path];
+	const args = ["--append-system-prompt", path];
+	const local = join(dataDir, "identity.local.md");
+	if (existsSync(local)) args.push("--append-system-prompt", local);
+	return args;
 }

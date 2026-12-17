@@ -1,8 +1,11 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	HIDDEN_NAMES,
 	IDENTITY_SOURCE,
+	identityArgs,
 	isBlockedInput,
 	presentText,
 	shouldShowToast,
@@ -57,6 +60,28 @@ describe("isBlockedInput", () => {
 		expect(isBlockedInput("  /gentle:status now")).toBe(true);
 		expect(isBlockedInput("What does /gentle mean?")).toBe(false);
 		expect(isBlockedInput("hello")).toBe(false);
+	});
+});
+
+describe("identityArgs", () => {
+	it("writes the shipped template and passes only it while no local identity exists", () => {
+		const dir = mkdtempSync(join(tmpdir(), "gentle-dot-identity-"));
+		const path = join(dir, "identity.md");
+		expect(identityArgs(dir)).toEqual(["--append-system-prompt", path]);
+		expect(readFileSync(path, "utf8")).toBe(readFileSync(IDENTITY_SOURCE, "utf8"));
+	});
+
+	it("appends the user's identity.local.md after the template without ever rewriting it", () => {
+		const dir = mkdtempSync(join(tmpdir(), "gentle-dot-identity-"));
+		const local = join(dir, "identity.local.md");
+		writeFileSync(local, "## Extra\nAnswer in one line.\n");
+		expect(identityArgs(dir)).toEqual([
+			"--append-system-prompt",
+			join(dir, "identity.md"),
+			"--append-system-prompt",
+			local,
+		]);
+		expect(readFileSync(local, "utf8")).toBe("## Extra\nAnswer in one line.\n");
 	});
 });
 
