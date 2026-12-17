@@ -1733,9 +1733,6 @@ export function bundledMcpCli(env: NodeJS.ProcessEnv = process.env): McpCli {
 /** The approval guard the daemon loads into the engine. */
 export const APPROVAL_GUARD = fileURLToPath(new URL("./extensions/approval-guard.ts", import.meta.url));
 
-/** The herdr watcher the daemon loads into the engine when herdr is running. */
-export const HERDR_WATCH = fileURLToPath(new URL("./extensions/herdr-watch.ts", import.meta.url));
-
 /** Why a connector action did not start; `message` is safe to show. */
 export type ConnectorRefusal = {
 	code:

@@ -23,7 +23,6 @@ import {
 	ConnectorManager,
 	type ConnectorOAuthOptions,
 	ConnectorStore,
-	HERDR_WATCH,
 	policyEnv,
 } from "./connectors.ts";
 import { claimDaemonDirs, daemonClaimDirs, daemonClaimMessage, releaseDaemonClaims } from "./daemon-claim.ts";
@@ -31,7 +30,7 @@ import { DiscordPackage } from "./discord-package.ts";
 import { discordProxyView } from "./discord-proxy-view.ts";
 import { directAccess, type EngineAccess, engineAccess } from "./engine-access.ts";
 import { approvalRequest } from "./extensions/approval-guard.ts";
-import { herdrSocketPath } from "./extensions/herdr-watch.ts";
+import { HERDR_WATCH, herdrSocketPath } from "./extensions/herdr-watch.ts";
 import {
 	claimEngineHome,
 	ensureMemoryProject,

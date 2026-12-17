@@ -14,6 +14,7 @@ import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 /** Every notice the watcher injects starts with this, so a notice is recognisable downstream. */
@@ -461,3 +462,6 @@ export function herdrSocketPath(
 	const fallback = join(home, ".config", "herdr", "herdr.sock");
 	return exists(fallback) ? fallback : undefined;
 }
+
+/** The herdr watcher the daemon loads into the engine when herdr is running. */
+export const HERDR_WATCH = fileURLToPath(new URL("./herdr-watch.ts", import.meta.url));
