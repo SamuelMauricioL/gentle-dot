@@ -133,7 +133,7 @@ describe("VoiceService.speak", () => {
 		expect(header(call, "content-type")).toBe("application/json");
 		expect(JSON.parse(String(call?.init.body))).toEqual({
 			model: "gpt-4o-mini-tts",
-			voice: "alloy",
+			voice: "nova",
 			input: "Hi! Here is the answer.",
 			response_format: "mp3",
 		});
@@ -144,7 +144,7 @@ describe("VoiceService.speak", () => {
 		await voice.speak("Done.", "es-ES");
 		expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
 			model: "gpt-4o-mini-tts",
-			voice: "alloy",
+			voice: "nova",
 			input: "Done.",
 			response_format: "mp3",
 			instructions: "Read this text aloud in Spanish (es-ES). Do not switch language.",
