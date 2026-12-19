@@ -101,6 +101,15 @@ export function MicIcon() {
 	);
 }
 
+/** A square: end the continuous voice session. */
+export function StopSquareIcon() {
+	return (
+		<Icon>
+			<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" />
+		</Icon>
+	);
+}
+
 /** A paper clip: attach files (S31.1). */
 export function PaperclipIcon() {
 	return (

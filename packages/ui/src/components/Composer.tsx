@@ -2,7 +2,7 @@ import { type ClipboardEvent, type KeyboardEvent, useEffect, useRef, useState } 
 import { formatSize } from "../uploads.ts";
 import type { AttachmentControls, PendingFile } from "../useAttachments.ts";
 import type { VoiceControls } from "../useVoice.ts";
-import { MicIcon, PaperclipIcon, SendIcon } from "./icons.tsx";
+import { MicIcon, PaperclipIcon, SendIcon, StopSquareIcon } from "./icons.tsx";
 import { newRequestId, type Send } from "./types.ts";
 
 interface ComposerProps {
@@ -32,8 +32,21 @@ export function Composer({
 	/** The last message could not go out; its text and files stay for another try (#21). */
 	const [refused, setRefused] = useState(false);
 	const box = useRef<HTMLTextAreaElement>(null);
-	const recording = voice?.phase === "recording";
-	const voiceStatus = voice?.phase === "transcribing" ? "Transcribing…" : voice?.note;
+	const continuous = voice?.continuous;
+	const continuousOn = continuous?.enabled === true;
+	const session = voice?.session;
+	const sessionActive = continuousOn && session?.active === true;
+	const recording = voice?.phase === "recording" && !continuousOn;
+	const voiceStatus =
+		voice?.phase === "transcribing" && !continuousOn ? "Transcribing…" : voice?.note;
+	const sessionLabel =
+		sessionActive && session?.display === "listening"
+			? "Listening…"
+			: sessionActive && session?.display === "thinking"
+				? "Thinking…"
+				: sessionActive && session?.display === "speaking"
+					? "Speaking…"
+					: undefined;
 
 	// A dictation to review joins what was already typed, and the cursor waits at its end.
 	const draft = voice?.draft;
@@ -101,6 +114,11 @@ export function Composer({
 			{voiceStatus ? (
 				<p className="voice-status" role="status" aria-label="Voice">
 					{voiceStatus}
+				</p>
+			) : null}
+			{sessionLabel ? (
+				<p className="voice-status voice-session" role="status" aria-label="Voice session">
+					{sessionLabel}
 				</p>
 			) : null}
 			{attachments && files.length > 0 ? (
@@ -202,19 +220,40 @@ export function Composer({
 				{voice?.mic ? (
 					<button
 						type="button"
-						className={`composer-mic${recording ? " composer-mic-on" : ""}`}
-						aria-label={recording ? (voice.sendOnStop ? "Stop and send" : "Stop and review") : "Talk"}
-						title={
-							voice.mic.available
-								? voice.sendOnStop
-									? "Tap to talk, tap again to send"
-									: "Tap to talk, tap again to review before sending"
-								: voice.mic.reason
+						className={`composer-mic${recording || sessionActive ? " composer-mic-on" : ""}`}
+						aria-label={
+							continuousOn
+								? sessionActive
+									? "End voice session"
+									: "Start voice session"
+								: recording
+									? voice.sendOnStop
+										? "Stop and send"
+										: "Stop and review"
+									: "Talk"
 						}
-						disabled={disabled || !voice.mic.available || voice.phase === "transcribing"}
-						onClick={recording ? voice.stop : voice.start}
+						title={
+							continuousOn
+								? continuous?.available === true
+									? sessionActive
+										? "End the voice conversation"
+										: "Start a voice conversation"
+									: (continuous?.reason ?? "Continuous voice mode is not available on this computer.")
+								: voice.mic.available
+									? voice.sendOnStop
+										? "Tap to talk, tap again to send"
+										: "Tap to talk, tap again to review before sending"
+									: voice.mic.reason
+						}
+						disabled={
+							disabled ||
+							(continuousOn
+								? continuous?.available !== true
+								: !voice.mic.available || voice.phase === "transcribing")
+						}
+						onClick={recording || sessionActive ? voice.stop : voice.start}
 					>
-						<MicIcon />
+						{sessionActive ? <StopSquareIcon /> : <MicIcon />}
 					</button>
 				) : null}
 				{recording ? null : (

@@ -3,22 +3,50 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { newRequestId, type Send } from "./components/types.ts";
 import { inDesktop } from "./desktop.ts";
 import { pickVoice, speakableText } from "./speech.ts";
+import { takeSentences } from "./speech-chunks.ts";
 import { type DotState, isBusy } from "./store.ts";
 import { speechLanguage, voiceLanguage } from "./voice-language.ts";
 import {
 	cancelNativeVoice,
+	type ContinuousVoiceStatus,
 	type NativeVoiceStatus,
 	nativeVoiceStatus,
 	onNativeVoice,
 	onVoiceModel,
+	onVoiceSession,
 	speakText,
 	startNativeVoice,
 	startRefusal,
 	stopNativeVoice,
 	stopSpeakingNative,
+	VOICE_CONTINUOUS_CHANGED_EVENT,
+	voiceContinuousStatus,
+	voiceSessionListen,
+	voiceSessionStart,
+	voiceSessionStop,
 } from "./voice-native.ts";
 
 export type VoicePhase = "idle" | "recording" | "transcribing";
+export type VoiceSessionPhase = "listening" | "waiting" | "closed";
+export type VoiceSessionDisplay = "listening" | "thinking" | "speaking";
+
+/** The continuous voice mode's state and timings (S1, S2, S7). */
+export interface VoiceContinuous {
+	enabled: boolean;
+	available: boolean;
+	reason?: string;
+	silenceMs: number;
+	idleMs: number;
+}
+
+/** The continuous voice session as the chat shows it (S2, S3, S9). */
+export interface VoiceSession {
+	active: boolean;
+	phase: VoiceSessionPhase;
+	reason?: string;
+	/** What to show while active: listening, waiting for the reply, or speaking it. */
+	display?: VoiceSessionDisplay;
+}
 
 /** The mic button: usable, or disabled with the reason. */
 export type MicState = { available: true } | { available: false; reason: string };
@@ -38,6 +66,10 @@ export interface VoiceControls {
 	note?: string;
 	speaking: boolean;
 	muted: boolean;
+	/** Whether continuous voice mode is on and usable (S1, S2, S7). */
+	continuous: VoiceContinuous;
+	/** The continuous voice session (S2, S3, S9). */
+	session: VoiceSession;
 	start(): void;
 	stop(): void;
 	cancel(): void;
@@ -106,6 +138,33 @@ function stopTimers(entry: Recording): void {
 	entry.stopMeter?.();
 }
 
+interface SessionSnapshot {
+	active: boolean;
+	phase: VoiceSessionPhase;
+	reason?: string;
+}
+
+/** One spoken turn while a continuous session streams its reply (S6). */
+interface StreamSpeech {
+	before: Set<string>;
+	messageId: string;
+	consumed: number;
+	buffer: string;
+	queue: string[];
+	done: boolean;
+	cancelled: boolean;
+	finished: boolean;
+	running: boolean;
+}
+
+const NO_CONTINUOUS: ContinuousVoiceStatus = {
+	enabled: false,
+	available: false,
+	silenceMs: 700,
+	idleMs: 20_000,
+};
+const CLOSED_SESSION: SessionSnapshot = { active: false, phase: "closed" };
+
 export function useVoice(state: DotState, send: Send): VoiceControls {
 	const desktop = inDesktop();
 	const [native, setNative] = useState<NativeVoiceStatus | undefined>(undefined);
@@ -116,6 +175,8 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	const [note, setNote] = useState<string | undefined>(undefined);
 	const [speaking, setSpeaking] = useState(false);
 	const [muted, setMutedState] = useState(() => readFlag(MUTED_KEY));
+	const [continuousState, setContinuousState] = useState<ContinuousVoiceStatus>(NO_CONTINUOUS);
+	const [sessionState, setSessionState] = useState<SessionSnapshot>(CLOSED_SESSION);
 
 	const phaseNow = useRef<VoicePhase>("idle");
 	const recording = useRef<Recording | undefined>(undefined);
@@ -125,12 +186,30 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	const audio = useRef<HTMLAudioElement | undefined>(undefined);
 	/** A reply to a spoken message is awaited: the ids of the messages shown before it. */
 	const voiceTurn = useRef<Set<string> | undefined>(undefined);
+	/** A notice the watcher injected: its reply is spoken with the same mechanism. */
+	const noticeTurn = useRef<Set<string> | undefined>(undefined);
+	const seenNotices = useRef<Set<string>>(new Set());
+	const continuousNow = useRef<ContinuousVoiceStatus>(continuousState);
+	const sessionNow = useRef<SessionSnapshot>(sessionState);
+	const streamRef = useRef<StreamSpeech | undefined>(undefined);
+	const streamToken = useRef(0);
+	const listenRequested = useRef(false);
 	const latest = useRef(state);
 	latest.current = state;
 	const mutedNow = useRef(muted);
 	mutedNow.current = muted;
 
 	const source = chooseSource(desktop, state.voice.transcribe, native);
+
+	const applyContinuous = useCallback((status: ContinuousVoiceStatus) => {
+		continuousNow.current = status;
+		setContinuousState(status);
+	}, []);
+
+	const setSession = useCallback((next: SessionSnapshot) => {
+		sessionNow.current = next;
+		setSessionState(next);
+	}, []);
 
 	const setPhase = useCallback((next: VoicePhase) => {
 		phaseNow.current = next;
@@ -151,7 +230,7 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		[setPhase],
 	);
 
-	const stopSpeaking = useCallback(() => {
+	const silenceSpeech = useCallback(() => {
 		pendingSpeech.current = undefined;
 		audio.current?.pause();
 		audio.current = undefined;
@@ -160,6 +239,100 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		if (inDesktop()) void stopSpeakingNative().catch(() => undefined);
 		setSpeaking(false);
 	}, []);
+
+	const cancelStream = useCallback(() => {
+		const current = streamRef.current;
+		if (current) {
+			current.cancelled = true;
+			current.queue.length = 0;
+			current.finished = true;
+		}
+		streamRef.current = undefined;
+		streamToken.current += 1;
+	}, []);
+
+	const stopSpeakingOnly = useCallback(() => {
+		cancelStream();
+		silenceSpeech();
+	}, [cancelStream, silenceSpeech]);
+
+	/** Returns the session to listening after a reply, unless the session closed meanwhile (S3, S6). */
+	const requestListen = useCallback(() => {
+		if (!desktop || !sessionNow.current.active) return;
+		if (listenRequested.current) return;
+		listenRequested.current = true;
+		void voiceSessionListen().then(
+			() => {
+				if (!sessionNow.current.active) return;
+				setSession({ ...sessionNow.current, phase: "listening" });
+			},
+			() => {
+				listenRequested.current = false;
+			},
+		);
+	}, [desktop, setSession]);
+
+	const finishStreamTurn = useCallback(
+		(state: StreamSpeech) => {
+			if (state.finished) return;
+			state.finished = true;
+			state.cancelled = true;
+			if (streamRef.current === state) streamRef.current = undefined;
+			if (voiceTurn.current === state.before) voiceTurn.current = undefined;
+			if (noticeTurn.current === state.before) noticeTurn.current = undefined;
+			setSpeaking(false);
+			requestListen();
+		},
+		[requestListen],
+	);
+
+	const pumpStream = useCallback(
+		async (state: StreamSpeech) => {
+			if (state.running || state.cancelled || state.finished) return;
+			state.running = true;
+			const token = streamToken.current;
+			try {
+				while (
+					!state.cancelled &&
+					!state.finished &&
+					streamRef.current === state &&
+					state.queue.length > 0
+				) {
+					const sentence = state.queue.shift()!;
+					if (mutedNow.current) continue;
+					setSpeaking(true);
+					try {
+						// The desktop's `say` resolves when it finishes, so the sentences play in order (S6).
+						await speakText(sentence, speechLanguage());
+					} catch {
+						// A sentence that failed to sound does not stop the rest of the turn.
+					}
+					if (
+						state.cancelled ||
+						state.finished ||
+						streamRef.current !== state ||
+						token !== streamToken.current
+					)
+						return;
+					if (state.queue.length === 0) setSpeaking(false);
+				}
+				if (state.cancelled || state.finished || streamRef.current !== state) return;
+				if (state.done && state.queue.length === 0) {
+					setSpeaking(false);
+					finishStreamTurn(state);
+				}
+			} finally {
+				state.running = false;
+			}
+		},
+		[finishStreamTurn],
+	);
+
+	const stopSpeaking = useCallback(() => {
+		const activeSession = sessionNow.current.active;
+		stopSpeakingOnly();
+		if (activeSession) requestListen();
+	}, [stopSpeakingOnly, requestListen]);
 
 	const speakWithSystem = useCallback((text: string) => {
 		// The language chosen in Settings, else the system's: nothing guesses it from the reply, so a
@@ -218,6 +391,7 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 			}
 			if (always || sendOnStopNow.current) {
 				voiceTurn.current = new Set(latest.current.messages.map((m) => m.id));
+				if (continuousNow.current.enabled && sessionNow.current.active) listenRequested.current = false;
 				send({ type: "send", text, requestId: newRequestId() });
 			} else {
 				dictated.current = true;
@@ -275,7 +449,43 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		[send, finish, setPhase],
 	);
 
+	const startSession = useCallback(async () => {
+		if (starting.current) return;
+		const status = continuousNow.current;
+		if (!status.available) {
+			setNote(status.reason ?? "Continuous voice mode is not available on this computer.");
+			return;
+		}
+		starting.current = true;
+		stopSpeakingOnly();
+		try {
+			await voiceSessionStart();
+			voiceTurn.current = undefined;
+			noticeTurn.current = undefined;
+			listenRequested.current = false;
+			setSession({ active: true, phase: "listening" });
+			setNote(undefined);
+		} catch (error) {
+			setNote(startRefusal(error));
+		} finally {
+			starting.current = false;
+		}
+	}, [setSession, stopSpeakingOnly]);
+
+	const stopSession = useCallback(() => {
+		stopSpeakingOnly();
+		voiceTurn.current = undefined;
+		noticeTurn.current = undefined;
+		listenRequested.current = false;
+		setSession({ active: false, phase: "closed" });
+		void voiceSessionStop().catch((error: unknown) => setNote(startRefusal(error)));
+	}, [setSession, stopSpeakingOnly]);
+
 	const stop = useCallback(() => {
+		if (desktop && continuousNow.current.enabled) {
+			if (sessionNow.current.active) stopSession();
+			return;
+		}
 		const current = recording.current;
 		if (!current || phaseNow.current !== "recording") return;
 		stopTimers(current);
@@ -285,7 +495,7 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		}
 		setPhase("transcribing");
 		stopNativeVoice().then(sendTranscript, (error: unknown) => finish(startRefusal(error)));
-	}, [finish, sendTranscript, setPhase]);
+	}, [desktop, finish, sendTranscript, setPhase, stopSession]);
 
 	const startDaemon = useCallback(async () => {
 		let stream: MediaStream;
@@ -327,14 +537,18 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 
 	const start = useCallback(() => {
 		if (phaseNow.current !== "idle" || starting.current) return;
-		stopSpeaking();
+		if (desktop && continuousNow.current.enabled) {
+			void startSession();
+			return;
+		}
+		stopSpeakingOnly();
 		if (source.kind === "none") return;
 		starting.current = true;
 		const run = source.kind === "daemon" ? startDaemon() : startNative();
 		void run.finally(() => {
 			starting.current = false;
 		});
-	}, [source.kind, startDaemon, startNative, stopSpeaking]);
+	}, [desktop, source.kind, startDaemon, startNative, startSession, stopSpeakingOnly]);
 
 	const cancel = useCallback(() => {
 		const current = recording.current;
@@ -363,6 +577,12 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		voiceTurn.current = undefined;
 	}, []);
 
+	// The listeners keep working across renders even though `send` changes identity.
+	const finishNow = useRef(finish);
+	finishNow.current = finish;
+	const sendTranscriptNow = useRef(sendTranscript);
+	sendTranscriptNow.current = sendTranscript;
+
 	// The desktop recognizer's status and live events.
 	useEffect(() => {
 		if (!desktop) return;
@@ -370,6 +590,13 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		void nativeVoiceStatus().then((status) => {
 			if (live) setNative(status);
 		});
+		const refreshContinuous = () => {
+			void voiceContinuousStatus().then((status) => {
+				if (live) applyContinuous(status);
+			});
+		};
+		refreshContinuous();
+		window.addEventListener(VOICE_CONTINUOUS_CHANGED_EVENT, refreshContinuous);
 		const off = onNativeVoice({
 			partial: (text) => {
 				if (phaseNow.current === "recording") setPartial(text);
@@ -380,27 +607,59 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 			error: (message) => {
 				// A note the wake word started has no button press behind it, so the recording state is
 				// the panel's phase, not a `recording` entry: both end here.
-				if (phaseNow.current === "recording" || recording.current?.kind === "native") finish(message);
+				if (phaseNow.current === "recording" || recording.current?.kind === "native")
+					finishNow.current(message);
 			},
 			// The wake word (S30.7): nobody pressed the button, so the panel mirrors the state the
 			// app already entered and sends the transcript through the same path a stopped note uses.
 			started: () => {
-				if (phaseNow.current === "idle") setPhase("recording");
+				if (phaseNow.current === "idle" && !continuousNow.current.enabled) setPhase("recording");
 			},
-			// A note the phrase started has no hands on the keyboard: it goes to the chat.
-			transcript: (text) => sendTranscript(text, true),
+			// A note the phrase started has no hands on the keyboard: it goes to the chat. A
+			// continuous session's transcript always goes straight out as a turn (S3, S4).
+			transcript: (text) => sendTranscriptNow.current(text, true),
 			// The backend owns the state; the panel only follows it. A recording phase the backend
 			// no longer reports is over, whatever the panel believed.
 			state: (state) => {
 				const phase = state.capture?.phase;
-				if (typeof phase === "string" && phase !== "recording" && phaseNow.current === "recording") finish();
+				if (typeof phase === "string" && phase !== "recording" && phaseNow.current === "recording")
+					finishNow.current();
 			},
 		}).catch(() => () => {});
+		let stopSessionEvents: (() => void) | undefined;
+		void onVoiceSession((event) => {
+			if (!live) return;
+			const closed = !event.active || event.phase === "closed";
+			setSession({
+				active: !closed,
+				phase: event.phase,
+				...(event.reason ? { reason: event.reason } : {}),
+			});
+			if (closed) {
+				// No session survives its close, and nothing is left talking (S8).
+				stopSpeakingOnly();
+				voiceTurn.current = undefined;
+				noticeTurn.current = undefined;
+				listenRequested.current = false;
+			} else if (event.phase === "listening") {
+				listenRequested.current = false;
+			}
+			void voiceContinuousStatus().then((status) => {
+				if (live) applyContinuous(status);
+			});
+		})
+			.then((stop) => {
+				stopSessionEvents = stop;
+				if (!live) stop();
+			})
+			.catch(() => undefined);
 		return () => {
 			live = false;
+			window.removeEventListener(VOICE_CONTINUOUS_CHANGED_EVENT, refreshContinuous);
 			void off.then((stopListening) => stopListening());
+			stopSessionEvents?.();
 		};
-	}, [desktop, finish, sendTranscript, setPhase]);
+	}, [desktop, setPhase, applyContinuous, setSession, stopSpeakingOnly]);
 
 	// Installing or removing the local model changes what the recognizer can do (#25).
 	useEffect(() => {
@@ -446,8 +705,6 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	// A turn the daemon injected is answered aloud with the same mechanism as a dictation: the ids
 	// that existed when the notice arrived, and whatever answer is not among them. The wire flag is
 	// only read here, at arrival, because chat history does not carry it back.
-	const noticeTurn = useRef<Set<string> | undefined>(undefined);
-	const seenNotices = useRef<Set<string>>(new Set());
 	useEffect(() => {
 		if (noticeTurn.current) return;
 		// Found by id, not by position: a batch of frames can land the notice before the answer in
@@ -459,22 +716,86 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		seenNotices.current.add(notice.id);
 		const arrival = state.messages.findIndex((message) => message.id === notice.id);
 		noticeTurn.current = new Set(state.messages.slice(0, arrival).map((message) => message.id));
+		if (continuousNow.current.enabled && sessionNow.current.active) listenRequested.current = false;
 	}, [state.messages]);
 
-	// Read the reply to a spoken message aloud once the assistant finished it.
+	// Read the reply to a spoken message aloud. In a continuous session the reply is spoken while
+	// it streams, sentence by sentence (S6); otherwise it is read once the assistant finished it.
 	useEffect(() => {
-		const dictated = voiceTurn.current;
-		const noticed = noticeTurn.current;
-		const before = dictated ?? noticed;
-		if (!before || isBusy(state.agentState)) return;
+		const before = voiceTurn.current ?? noticeTurn.current;
+		if (!before) return;
 		const reply = state.messages.findLast((m) => m.role === "assistant" && !before.has(m.id));
-		if (!reply || reply.streaming) return;
-		if (dictated) voiceTurn.current = undefined;
-		else noticeTurn.current = undefined;
+		if (!reply) return;
+
+		if (desktop && continuousNow.current.enabled && sessionNow.current.active) {
+			let stream = streamRef.current;
+			if (!stream || stream.before !== before) {
+				if (stream) {
+					stream.cancelled = true;
+					stream.queue.length = 0;
+					stream.finished = true;
+				}
+				stream = {
+					before,
+					messageId: reply.id,
+					consumed: 0,
+					buffer: "",
+					queue: [],
+					done: false,
+					cancelled: false,
+					finished: false,
+					running: false,
+				};
+				streamRef.current = stream;
+			} else if (stream.messageId !== reply.id) {
+				// A tool call can leave an empty assistant message before the answer: retarget the
+				// stream when nothing from the earlier message has been spoken yet.
+				if (stream.consumed === 0 && stream.queue.length === 0 && !stream.running) {
+					stream.messageId = reply.id;
+					stream.consumed = 0;
+					stream.buffer = "";
+					stream.done = false;
+				}
+			}
+			if (stream.messageId === reply.id && !stream.done && !stream.cancelled) {
+				const fresh = reply.text.slice(stream.consumed);
+				if (fresh) stream.buffer += fresh;
+				stream.consumed = reply.text.length;
+				const replyDone = !reply.streaming && !isBusy(state.agentState);
+				if (replyDone && reply.note) {
+					// An errored or stopped reply is not read: silence it and go back to listening.
+					stream.cancelled = true;
+					stream.queue.length = 0;
+					stream.buffer = "";
+					stream.done = true;
+					silenceSpeech();
+					finishStreamTurn(stream);
+					return;
+				}
+				const { sentences, rest } = takeSentences(stream.buffer, replyDone);
+				stream.buffer = rest;
+				for (const sentence of sentences) {
+					const piece = speakableText(sentence).slice(0, MAX_VOICE_TEXT);
+					if (piece) stream.queue.push(piece);
+				}
+				if (replyDone) stream.done = true;
+				if (stream.done && stream.queue.length === 0) {
+					if (!stream.running) finishStreamTurn(stream);
+				} else if (stream.queue.length > 0 || stream.running) {
+					void pumpStream(stream);
+				}
+			}
+			return;
+		}
+
+		if (isBusy(state.agentState)) return;
+		if (reply.streaming) return;
+		if (voiceTurn.current === before) voiceTurn.current = undefined;
+		if (noticeTurn.current === before) noticeTurn.current = undefined;
 		// A turn that ends with nothing to say is consumed, so a later unrelated answer is not read.
 		if (!reply.text.trim()) return;
 		if (!reply.note) speak(reply.text);
-	}, [state.messages, state.agentState, speak]);
+	}, [state.messages, state.agentState, desktop, speak, finishStreamTurn, pumpStream, silenceSpeech]);
 
 	// Esc cancels a recording before the panel sees it (it would hide the panel).
 	useEffect(() => {
@@ -491,8 +812,8 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 	// Leaving the chat drops a recording and silences the voice.
 	const cancelNow = useRef(cancel);
 	cancelNow.current = cancel;
-	const stopSpeakingNow = useRef(stopSpeaking);
-	stopSpeakingNow.current = stopSpeaking;
+	const stopSpeakingNow = useRef(stopSpeakingOnly);
+	stopSpeakingNow.current = stopSpeakingOnly;
 	useEffect(
 		() => () => {
 			cancelNow.current();
@@ -501,12 +822,33 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		[],
 	);
 
-	const mic: MicState | undefined =
-		source.kind === "none"
+	const continuousOn = desktop && continuousState.enabled;
+	const mic: MicState | undefined = continuousOn
+		? continuousState.available
+			? { available: true }
+			: {
+					available: false,
+					reason: continuousState.reason ?? "Continuous voice mode is not available on this computer.",
+				}
+		: source.kind === "none"
 			? source.reason
 				? { available: false, reason: source.reason }
 				: undefined
 			: { available: true };
+
+	const display: VoiceSessionDisplay | undefined = sessionState.active
+		? sessionState.phase === "listening"
+			? "listening"
+			: sessionState.phase === "waiting"
+				? speaking
+					? "speaking"
+					: "thinking"
+				: undefined
+		: undefined;
+	const session: VoiceSession = {
+		...sessionState,
+		...(display ? { display } : {}),
+	};
 
 	return {
 		...(mic ? { mic } : {}),
@@ -517,6 +859,8 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		...(note ? { note } : {}),
 		speaking,
 		muted,
+		continuous: continuousState,
+		session,
 		start,
 		stop,
 		cancel,

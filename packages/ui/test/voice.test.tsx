@@ -589,3 +589,223 @@ describe("reviewing a dictation before sending (the default)", () => {
 		expect(box().value).toBe("");
 	});
 });
+
+describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => {
+	const continuousStatus = (
+		patch: Partial<{ enabled: boolean; available: boolean; reason: string; silenceMs: number; idleMs: number }> = {},
+	) => ({
+		enabled: true,
+		available: true,
+		silenceMs: 700,
+		idleMs: 20_000,
+		...patch,
+	});
+	const invoked = (command: string) => h.invoke.mock.calls.filter(([c]) => c === command);
+	const emit = (name: string, payload: unknown) => act(() => h.listeners.get(name)?.({ payload }));
+
+	function desktop(options: {
+		status?: unknown;
+		continuous?: unknown;
+		stopText?: string;
+		onCommand?: (command: string, args: unknown) => Promise<unknown> | unknown | undefined;
+	} = {}) {
+		h.tauri = true;
+		const status = options.status ?? { available: true };
+		const statusContinuous = options.continuous ?? continuousStatus();
+		h.invoke = vi.fn((command: string, args?: unknown) => {
+			const handled = options.onCommand?.(command, args);
+			if (handled !== undefined) return Promise.resolve(handled);
+			if (command === "voice_status") return Promise.resolve(status);
+			if (command === "voice_continuous_status") return Promise.resolve(statusContinuous);
+			if (command === "voice_stop") return Promise.resolve({ text: options.stopText ?? "hola mundo" });
+			return Promise.resolve(undefined);
+		});
+	}
+
+	it("keeps the mic as dictation when the mode is off", async () => {
+		desktop({ continuous: continuousStatus({ enabled: false }) });
+		render(<Harness initial={withVoice(false)} />);
+		await waitFor(() => expect(talk()).toBeEnabled());
+		await userEvent.click(talk());
+		expect(invoked("voice_start")).toHaveLength(1);
+		expect(invoked("voice_session_start")).toHaveLength(0);
+	});
+
+	it("starts a session from the mic and stops it when active", async () => {
+		desktop();
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		await userEvent.click(startButton);
+		await waitFor(() => expect(invoked("voice_session_start")).toHaveLength(1));
+		expect(await screen.findByText("Listening…")).toBeInTheDocument();
+
+		emit("voice://session", { active: true, phase: "listening" });
+		const endButton = await screen.findByRole("button", { name: "End voice session" });
+		expect(endButton).toBeEnabled();
+		await userEvent.click(endButton);
+		await waitFor(() => expect(invoked("voice_session_stop")).toHaveLength(1));
+		expect(invoked("stop_speaking").length).toBeGreaterThan(0);
+		await waitFor(() => expect(screen.queryByText("Listening…")).toBeNull());
+	});
+
+	it("disables the session control and shows why when unavailable", async () => {
+		desktop({
+			continuous: continuousStatus({
+				enabled: true,
+				available: false,
+				reason: "Download the local voice model in Connectors.",
+			}),
+		});
+		render(<Harness initial={withVoice(false)} />);
+		const button = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(button).toBeDisabled());
+		expect(button).toHaveAccessibleDescription("Download the local voice model in Connectors.");
+	});
+
+	it("sends a transcript from a session as a turn even in review mode", async () => {
+		localStorage.removeItem("gentle-dot-voice-send");
+		desktop();
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		await waitFor(() =>
+			expect(sentOf("send").map((m) => m.text)).toEqual(["hola"]),
+		);
+		expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).value).toBe("");
+	});
+
+	it("speaks a streaming reply sentence by sentence and returns to listening after the last chunk", async () => {
+		const spoken: string[] = [];
+		const releases: (() => void)[] = [];
+		desktop({
+			onCommand: (command, args) => {
+				if (command === "speak_text") {
+					spoken.push((args as { text: string }).text);
+					return new Promise<void>((resolve) => releases.push(resolve));
+				}
+				return undefined;
+			},
+		});
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+
+		emit("voice://transcript", { text: "hola" });
+		server({ type: "user_message", messageId: "u1", text: "hola" }, { type: "agent_state", state: "thinking" });
+		expect(sentOf("send").map((m) => m.text)).toEqual(["hola"]);
+		emit("voice://session", { active: true, phase: "waiting" });
+
+		server({ type: "message_delta", messageId: "a1", delta: "First sentence here. Second " });
+		await waitFor(() => expect(spoken).toEqual(["First sentence here."]));
+		expect(await screen.findByText("Speaking…")).toBeInTheDocument();
+
+		server({ type: "message_delta", messageId: "a1", delta: "sentence is longer." });
+		expect(spoken).toHaveLength(1);
+		await act(async () => {
+			releases.shift()?.();
+		});
+		await waitFor(() => expect(spoken).toEqual(["First sentence here.", "Second sentence is longer."]));
+
+		server(
+			{ type: "message_done", messageId: "a1", text: "First sentence here. Second sentence is longer." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await act(async () => {
+			releases.shift()?.();
+		});
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		// The reply is not spoken a second time once the turn completes.
+		expect(spoken).toEqual(["First sentence here.", "Second sentence is longer."]);
+		expect(invoked("speak_text")).toHaveLength(2);
+	});
+
+	it("speaks a notice reply in a session and returns to listening", async () => {
+		const spoken: string[] = [];
+		desktop({
+			onCommand: (command, args) => {
+				if (command === "speak_text") {
+					spoken.push((args as { text: string }).text);
+					return Promise.resolve();
+				}
+				return undefined;
+			},
+		});
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		server(
+			{ type: "user_message", messageId: "u9", text: "[gentle-dot] Pane w7:pF finished", notice: true },
+			{ type: "agent_state", state: "working" },
+			{ type: "message_delta", messageId: "a9", delta: "The pane finished the task." },
+			{ type: "message_done", messageId: "a9", text: "The pane finished the task." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(spoken).toEqual(["The pane finished the task."]));
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+	});
+
+	it("returns to listening without speaking when the reply is empty", async () => {
+		desktop();
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		server(
+			{ type: "user_message", messageId: "u1", text: "hola" },
+			{ type: "agent_state", state: "thinking" },
+			{ type: "message_done", messageId: "a1", text: "" },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(invoked("speak_text")).toHaveLength(0);
+	});
+
+	it("cancels speech on Stop and still returns to listening", async () => {
+		const spoken: string[] = [];
+		const releases: (() => void)[] = [];
+		desktop({
+			onCommand: (command, args) => {
+				if (command === "speak_text") {
+					spoken.push((args as { text: string }).text);
+					return new Promise<void>((resolve) => releases.push(resolve));
+				}
+				return undefined;
+			},
+		});
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		server({ type: "user_message", messageId: "u1", text: "hola" }, { type: "agent_state", state: "thinking" });
+		emit("voice://session", { active: true, phase: "waiting" });
+		server({
+			type: "message_delta",
+			messageId: "a1",
+			delta: "First sentence is here. Second sentence is also here.",
+		});
+		await waitFor(() => expect(spoken).toEqual(["First sentence is here."]));
+
+		await userEvent.click(screen.getByRole("button", { name: "Stop" }));
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(invoked("stop_speaking").length).toBeGreaterThan(0);
+		await act(async () => {
+			releases.shift()?.();
+		});
+		await act(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		});
+		expect(spoken).toEqual(["First sentence is here."]);
+	});
+});

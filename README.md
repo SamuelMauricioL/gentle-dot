@@ -70,6 +70,8 @@ With your permission, Gentle Dot sees the screen and operates your apps: clicks,
 
 Press the mic and speak: the transcript lands in the input for you to review, or goes out as soon as you stop if you prefer. Replies to what you said are read aloud. Speech runs on your Mac by default; download the optional local model (NVIDIA Parakeet, 25 languages including Spanish) to keep your voice fully offline, or connect an OpenAI API key.
 
+In the desktop app, Settings → Continuous voice mode turns the mic into a conversation control: it keeps listening after each spoken reply (no wake word needed), speaks the answer sentence by sentence as it streams, and returns to listening on its own. It is off by default and uses the same local recognizer and system voice.
+
 ---
 
 ### Your accounts, your models

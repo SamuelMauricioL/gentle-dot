@@ -202,3 +202,104 @@ export function speakText(text: string, locale?: string): Promise<void> {
 export function stopSpeakingNative(): Promise<void> {
 	return invoke<void>("stop_speaking");
 }
+
+/**
+ * Continuous voice mode (S1, S2, S7): whether it is on and usable, and its two timings. Only the
+ * desktop app has it; the browser path is unchanged.
+ */
+export interface ContinuousVoiceStatus {
+	enabled: boolean;
+	available: boolean;
+	reason?: string;
+	silenceMs: number;
+	idleMs: number;
+}
+
+export interface ContinuousVoicePatch {
+	enabled?: boolean;
+	silenceMs?: number;
+	idleMs?: number;
+}
+
+const CONTINUOUS_UNAVAILABLE = "Continuous voice mode is not available on this computer.";
+const DEFAULT_SILENCE_MS = 700;
+const DEFAULT_IDLE_MS = 20_000;
+
+function continuousStatusOf(
+	status: Partial<ContinuousVoiceStatus> | undefined | null,
+): ContinuousVoiceStatus {
+	const silenceMs =
+		typeof status?.silenceMs === "number" && Number.isFinite(status.silenceMs)
+			? status.silenceMs
+			: DEFAULT_SILENCE_MS;
+	const idleMs =
+		typeof status?.idleMs === "number" && Number.isFinite(status.idleMs) ? status.idleMs : DEFAULT_IDLE_MS;
+	return {
+		enabled: status?.enabled === true,
+		available: status?.available === true,
+		...(typeof status?.reason === "string" && status.reason ? { reason: status.reason } : {}),
+		silenceMs,
+		idleMs,
+	};
+}
+
+/** The mode's stored state and timings; a failure reads as off and unavailable. */
+export async function voiceContinuousStatus(): Promise<ContinuousVoiceStatus> {
+	try {
+		return continuousStatusOf(await invoke<Partial<ContinuousVoiceStatus> | undefined>("voice_continuous_status"));
+	} catch (error) {
+		return {
+			enabled: false,
+			available: false,
+			reason: typeof error === "string" && error ? error : CONTINUOUS_UNAVAILABLE,
+			silenceMs: DEFAULT_SILENCE_MS,
+			idleMs: DEFAULT_IDLE_MS,
+		};
+	}
+}
+
+/** Changes the mode or its timings; rejects with the app's reason when enabling is refused. */
+export async function voiceContinuousSet(patch: ContinuousVoicePatch): Promise<ContinuousVoiceStatus> {
+	return continuousStatusOf(
+		await invoke<Partial<ContinuousVoiceStatus> | undefined>("voice_continuous_set", { ...patch }),
+	);
+}
+
+/** Starts a continuous listening session; rejects with the app's reason when unavailable. */
+export function voiceSessionStart(): Promise<void> {
+	return invoke<void>("voice_session_start");
+}
+
+/** Closes the active continuous session. */
+export function voiceSessionStop(): Promise<void> {
+	return invoke<void>("voice_session_stop");
+}
+
+/** After a reply finished speaking: starts a fresh listening turn in the same session. */
+export function voiceSessionListen(): Promise<void> {
+	return invoke<void>("voice_session_listen");
+}
+
+export interface VoiceSessionEvent {
+	active: boolean;
+	phase: "listening" | "waiting" | "closed";
+	reason?: string;
+}
+
+/** Tells the chat hook that Settings changed the mode, so the mic switches without a reload. */
+export const VOICE_CONTINUOUS_CHANGED_EVENT = "gentle-dot:continuous-voice-changed";
+
+/** Listens to the continuous session's state changes (`voice://session`). */
+export async function onVoiceSession(handler: (event: VoiceSessionEvent) => void): Promise<() => void> {
+	const { listen } = await tauriEvents();
+	return listen<Partial<VoiceSessionEvent>>("voice://session", (event) => {
+		const payload = event.payload;
+		const phase = payload?.phase;
+		if (phase !== "listening" && phase !== "waiting" && phase !== "closed") return;
+		handler({
+			active: payload?.active === true && phase !== "closed",
+			phase,
+			...(typeof payload?.reason === "string" && payload.reason ? { reason: payload.reason } : {}),
+		});
+	});
+}

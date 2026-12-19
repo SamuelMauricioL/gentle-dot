@@ -22,6 +22,12 @@ const h = vi.hoisted(() => ({
 	/** The panel's `listen` calls by event name, so a test can push what the app would (S1). */
 	listeners: new Map<string, (event: { payload: unknown }) => void>(),
 	state: undefined as unknown as DotState,
+	continuousEnabled: false,
+	continuousAvailable: true,
+	continuousReason: undefined as string | undefined,
+	silenceMs: 700,
+	idleMs: 20_000,
+	continuousSetResult: undefined as undefined | ((args: Record<string, unknown>) => Promise<unknown>),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -103,6 +109,12 @@ beforeEach(() => {
 	];
 	h.chosen = null;
 	h.inputSetResult = undefined;
+	h.continuousEnabled = false;
+	h.continuousAvailable = true;
+	h.continuousReason = undefined;
+	h.silenceMs = 700;
+	h.idleMs = 20_000;
+	h.continuousSetResult = undefined;
 	h.listeners = new Map();
 	h.state = { ...initialState, connection: "open", agentState: "idle" };
 	vi.spyOn(navigator, "userAgent", "get").mockReturnValue(MAC_AGENT);
@@ -133,6 +145,30 @@ beforeEach(() => {
 				h.memory = memory;
 				h.memoryError = undefined;
 				return { memory };
+			}
+			case "voice_continuous_status":
+				return {
+					enabled: h.continuousEnabled,
+					available: h.continuousAvailable,
+					...(h.continuousReason ? { reason: h.continuousReason } : {}),
+					silenceMs: h.silenceMs,
+					idleMs: h.idleMs,
+				};
+			case "voice_continuous_set": {
+				const patch = (args ?? {}) as Record<string, unknown>;
+				if (h.continuousSetResult) return h.continuousSetResult(patch);
+				if (patch.enabled === true && !h.continuousAvailable)
+					throw "No local speech recognizer is available.";
+				if (typeof patch.enabled === "boolean") h.continuousEnabled = patch.enabled;
+				if (typeof patch.silenceMs === "number") h.silenceMs = patch.silenceMs;
+				if (typeof patch.idleMs === "number") h.idleMs = patch.idleMs;
+				return {
+					enabled: h.continuousEnabled,
+					available: h.continuousAvailable,
+					...(h.continuousReason ? { reason: h.continuousReason } : {}),
+					silenceMs: h.silenceMs,
+					idleMs: h.idleMs,
+				};
 			}
 			default:
 				return null;
@@ -528,5 +564,63 @@ describe("how a microphone is shown (S4)", () => {
 		expect(missingChoice({ devices: [], chosen: "uid-gone", default: null })).toBe(false);
 		expect(deviceValue({ devices, chosen: null, default: "uid-1" })).toBe("");
 		expect(deviceValue({ devices, chosen: "uid-1", default: "uid-1" })).toBe("uid-1");
+	});
+});
+
+describe("continuous voice mode (S1, S7)", () => {
+	async function openContinuous() {
+		await openSettings();
+		return screen.findByRole("region", { name: "Continuous voice mode" });
+	}
+
+	it("shows the toggle off by default and turns it on through the app", async () => {
+		const section = await openContinuous();
+		const toggle = within(section).getByRole("checkbox", { name: "Continuous voice mode" });
+		await waitFor(() => expect(toggle).toBeEnabled());
+		expect(toggle).not.toBeChecked();
+		expect(within(section).queryByLabelText("End-of-turn silence (ms)")).toBeNull();
+		await userEvent.click(toggle);
+		await waitFor(() => expect(invoked("voice_continuous_set")).toHaveLength(1));
+		expect(invoked("voice_continuous_set")[0]?.[1]).toEqual({ enabled: true });
+		await waitFor(() => expect(toggle).toBeChecked());
+	});
+
+	it("disables the toggle and shows why when no local recognizer is available", async () => {
+		h.continuousAvailable = false;
+		h.continuousReason = "Download the local voice model in Connectors.";
+		const section = await openContinuous();
+		const toggle = within(section).getByRole("checkbox", { name: "Continuous voice mode" });
+		await waitFor(() => expect(toggle).toBeDisabled());
+		expect(within(section).getByText("Download the local voice model in Connectors.")).toBeInTheDocument();
+	});
+
+	it("shows the app's reason when enabling is refused", async () => {
+		h.continuousSetResult = async () => {
+			throw "No local speech recognizer is available.";
+		};
+		const section = await openContinuous();
+		const toggle = within(section).getByRole("checkbox", { name: "Continuous voice mode" });
+		await waitFor(() => expect(toggle).toBeEnabled());
+		await userEvent.click(toggle);
+		expect(await within(section).findByRole("alert")).toHaveTextContent(
+			"No local speech recognizer is available.",
+		);
+		expect(toggle).not.toBeChecked();
+	});
+
+	it("exposes and saves the two timings when enabled", async () => {
+		h.continuousEnabled = true;
+		const section = await openContinuous();
+		const silence = within(section).getByLabelText("End-of-turn silence (ms)");
+		const idle = within(section).getByLabelText("Idle close (ms)");
+		await waitFor(() => expect(silence).toHaveValue(700));
+		expect(idle).toHaveValue(20_000);
+		fireEvent.change(silence, { target: { value: "900" } });
+		fireEvent.change(idle, { target: { value: "30000" } });
+		await userEvent.click(within(section).getByRole("button", { name: "Save timings" }));
+		await waitFor(() => expect(invoked("voice_continuous_set")).toHaveLength(1));
+		expect(invoked("voice_continuous_set")[0]?.[1]).toEqual({ silenceMs: 900, idleMs: 30_000 });
+		expect(h.silenceMs).toBe(900);
+		expect(h.idleMs).toBe(30_000);
 	});
 });

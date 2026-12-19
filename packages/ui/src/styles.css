@@ -1266,6 +1266,10 @@ html[data-effects="none"] .chat-panel {
 	color: var(--muted);
 }
 
+.voice-session {
+	color: var(--accent);
+}
+
 /* ---------- Accounts ---------- */
 
 .onboarding {
