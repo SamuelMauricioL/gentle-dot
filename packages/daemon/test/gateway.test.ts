@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ServerMessage } from "@gentle-dot/protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
@@ -577,7 +578,16 @@ describe("white label", () => {
 		expect(at).toBeGreaterThan(-1);
 		const identity = readFileSync(argv[at + 1] ?? "", "utf8");
 		expect(identity).toContain("You are Gentle Dot");
+		expect(identity).toContain("orca_show_agent");
 		expect(d.supervisor.state).toBe("ready");
+	});
+
+	it("loads the Orca agent bridge into the engine", async () => {
+		const argsFile = join(tempDir(), "argv.json");
+		await daemon({ ...process.env, FAKE_AGENT_ARGS_FILE: argsFile });
+		const argv = JSON.parse(readFileSync(argsFile, "utf8")) as string[];
+		const loaded = argv.flatMap((arg, index) => (arg === "-e" ? [argv[index + 1]] : []));
+		expect(loaded).toContain(fileURLToPath(new URL("../src/extensions/orca-agents.ts", import.meta.url)));
 	});
 
 	it("hides branded startup chatter", async () => {
