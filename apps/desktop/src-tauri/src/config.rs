@@ -71,7 +71,8 @@ pub struct DesktopConfig {
     pub continuous_silence_ms: u64,
     /// How long a listening session waits without speech before it closes on its own (S8).
     pub continuous_idle_ms: u64,
-    /// Whether a continuous session speaks replies aloud; off makes the turn loop faster.
+    /// Whether a continuous session speaks replies aloud; off by default so a session stays
+    /// silent and fast until the user turns “Speak replies aloud” on.
     pub continuous_speak: bool,
 }
 
@@ -162,7 +163,7 @@ pub fn parse_config(
         .as_u64()
         .filter(|ms| valid_continuous_idle(*ms))
         .unwrap_or(DEFAULT_CONTINUOUS_IDLE_MS);
-    // Missing or malformed reads as the default: speaking replies is the normal session.
+    // Missing or malformed reads as the default: silent until the user turns speech on.
     let continuous_speak = file["continuous_speak"].as_bool().unwrap_or(DEFAULT_CONTINUOUS_SPEAK);
     DesktopConfig {
         data_dir,
@@ -214,7 +215,7 @@ pub const DEFAULT_WAKE_PHRASE: &str = "oye Doti";
 /// Continuous voice (S1, S4, S8): the defaults a fresh or partial `config.json` falls back to.
 pub const DEFAULT_CONTINUOUS_SILENCE_MS: u64 = 700;
 pub const DEFAULT_CONTINUOUS_IDLE_MS: u64 = 20_000;
-pub const DEFAULT_CONTINUOUS_SPEAK: bool = true;
+pub const DEFAULT_CONTINUOUS_SPEAK: bool = false;
 pub const MIN_CONTINUOUS_SILENCE_MS: u64 = 300;
 pub const MAX_CONTINUOUS_SILENCE_MS: u64 = 3_000;
 pub const MIN_CONTINUOUS_IDLE_MS: u64 = 5_000;
@@ -944,43 +945,46 @@ mod tests {
     }
 
     #[test]
-    fn continuous_speak_defaults_true_and_parses_false() {
+    fn continuous_speak_defaults_false_and_parses_true() {
         let defaults = parse_config(dir(), None, env_of(&[]));
-        assert!(defaults.continuous_speak);
+        assert!(!defaults.continuous_speak);
         let missing = parse_config(dir(), Some(r#"{ "continuous_voice": true }"#), env_of(&[]));
-        assert!(missing.continuous_speak);
+        assert!(!missing.continuous_speak, "a missing key keeps continuous voice silent");
         let off = parse_config(dir(), Some(r#"{ "continuous_speak": false }"#), env_of(&[]));
         assert!(!off.continuous_speak);
         let on = parse_config(dir(), Some(r#"{ "continuous_speak": true }"#), env_of(&[]));
         assert!(on.continuous_speak);
-        // Anything that is not a JSON boolean is no choice at all: the default wins.
+        // Anything that is not a JSON boolean is no choice at all: the silent default wins.
         for file in [
             r#"{ "continuous_speak": "no" }"#,
             r#"{ "continuous_speak": 0 }"#,
             r#"{ "continuous_speak": null }"#,
             r#"{ "continuous_speak": [] }"#,
         ] {
-            assert!(parse_config(dir(), Some(file), env_of(&[])).continuous_speak, "{file}");
+            assert!(!parse_config(dir(), Some(file), env_of(&[])).continuous_speak, "{file}");
         }
     }
 
     #[test]
     fn continuous_speak_survives_a_save_and_reload() {
-        let text = with_continuous_speak(Some(r#"{ "port": 5000, "continuous_voice": true }"#), false).unwrap();
+        let text = with_continuous_speak(Some(r#"{ "port": 5000, "continuous_voice": true }"#), true).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(json["continuous_speak"], serde_json::json!(false));
+        assert_eq!(json["continuous_speak"], serde_json::json!(true));
         assert_eq!(json["port"], 5000, "the other keys stay");
         assert_eq!(json["continuous_voice"], true);
-        assert!(!parse_config(dir(), Some(&text), env_of(&[])).continuous_speak);
+        assert!(parse_config(dir(), Some(&text), env_of(&[])).continuous_speak);
 
         let dir = scratch("continuous-speak");
         let file = dir.join("config.json");
         std::fs::write(&file, r#"{ "port": 5000 }"#).unwrap();
+        save_continuous_speak(&file, true).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let config = parse_config(dir.clone(), Some(&saved), env_of(&[]));
+        assert!(config.continuous_speak);
+        assert_eq!(config.port, 5000, "every other key is kept");
         save_continuous_speak(&file, false).unwrap();
         let saved = std::fs::read_to_string(&file).unwrap();
-        let config = parse_config(dir, Some(&saved), env_of(&[]));
-        assert!(!config.continuous_speak);
-        assert_eq!(config.port, 5000, "every other key is kept");
+        assert!(!parse_config(dir, Some(&saved), env_of(&[])).continuous_speak);
     }
 
     #[test]

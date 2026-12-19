@@ -37,7 +37,7 @@ export interface VoiceContinuous {
 	reason?: string;
 	silenceMs: number;
 	idleMs: number;
-	/** Whether a continuous session speaks replies aloud; off keeps the turn loop fast. */
+	/** Whether a continuous session speaks replies aloud; off by default keeps the turn loop silent and fast. */
 	speak: boolean;
 }
 
@@ -164,7 +164,7 @@ const NO_CONTINUOUS: ContinuousVoiceStatus = {
 	available: false,
 	silenceMs: 700,
 	idleMs: 20_000,
-	speak: true,
+	speak: false,
 };
 const CLOSED_SESSION: SessionSnapshot = { active: false, phase: "closed" };
 

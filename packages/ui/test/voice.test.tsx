@@ -605,7 +605,7 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 		available: true,
 		silenceMs: 700,
 		idleMs: 20_000,
-		speak: true,
+		speak: false,
 		...patch,
 	});
 	const invoked = (command: string) => h.invoke.mock.calls.filter(([c]) => c === command);
@@ -685,6 +685,46 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 		expect(invoked("speak_text")).toHaveLength(0);
 		await waitFor(() => expect(screen.getByText("Listening…")).toBeInTheDocument());
 		expect(screen.queryByText("Thinking…")).toBeNull();
+	});
+
+	it("stays silent with the default status and still returns to listening after a streamed reply", async () => {
+		desktop();
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		server({ type: "user_message", messageId: "u1", text: "hola" }, { type: "agent_state", state: "thinking" });
+		emit("voice://session", { active: true, phase: "waiting" });
+		server(
+			{ type: "message_delta", messageId: "a1", delta: "Listo." },
+			{ type: "message_done", messageId: "a1", text: "Listo." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(invoked("speak_text")).toHaveLength(0);
+		await waitFor(() => expect(screen.getByText("Listening…")).toBeInTheDocument());
+	});
+
+	it("treats a continuous status without a speak key as silent and still returns to listening", async () => {
+		desktop({ continuous: { enabled: true, available: true, silenceMs: 700, idleMs: 20_000 } });
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		server({ type: "user_message", messageId: "u1", text: "hola" }, { type: "agent_state", state: "thinking" });
+		emit("voice://session", { active: true, phase: "waiting" });
+		server(
+			{ type: "message_delta", messageId: "a1", delta: "Listo." },
+			{ type: "message_done", messageId: "a1", text: "Listo." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(invoked("speak_text")).toHaveLength(0);
+		await waitFor(() => expect(screen.getByText("Listening…")).toBeInTheDocument());
 	});
 
 	it("silences the rest of the turn when speak replies is turned off mid-session and still returns to listening", async () => {
@@ -807,6 +847,7 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 	it("follows the final answer after a tool-call preamble and returns to listening", async () => {
 		const spoken: string[] = [];
 		desktop({
+			continuous: continuousStatus({ speak: true }),
 			onCommand: (command, args) => {
 				if (command === "speak_text") {
 					spoken.push((args as { text: string }).text);
@@ -848,6 +889,7 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 	it("speaks a single short reply with no sentence terminator and returns to listening", async () => {
 		const spoken: string[] = [];
 		desktop({
+			continuous: continuousStatus({ speak: true }),
 			onCommand: (command, args) => {
 				if (command === "speak_text") {
 					spoken.push((args as { text: string }).text);
@@ -876,7 +918,7 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 	});
 
 	it("stays silent while muted during an active turn and still returns to listening", async () => {
-		desktop();
+		desktop({ continuous: continuousStatus({ speak: true }) });
 		render(<Harness initial={withVoice(false)} />);
 		const startButton = await screen.findByRole("button", { name: "Start voice session" });
 		await waitFor(() => expect(startButton).toBeEnabled());
@@ -902,6 +944,7 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 		const spoken: string[] = [];
 		const releases: (() => void)[] = [];
 		desktop({
+			continuous: continuousStatus({ speak: true }),
 			onCommand: (command, args) => {
 				if (command === "speak_text") {
 					spoken.push((args as { text: string }).text);
@@ -948,6 +991,7 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 	it("speaks a notice reply in a session and returns to listening", async () => {
 		const spoken: string[] = [];
 		desktop({
+			continuous: continuousStatus({ speak: true }),
 			onCommand: (command, args) => {
 				if (command === "speak_text") {
 					spoken.push((args as { text: string }).text);
@@ -973,7 +1017,7 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 	});
 
 	it("returns to listening without speaking when the reply is empty", async () => {
-		desktop();
+		desktop({ continuous: continuousStatus({ speak: true }) });
 		render(<Harness initial={withVoice(false)} />);
 		const startButton = await screen.findByRole("button", { name: "Start voice session" });
 		await waitFor(() => expect(startButton).toBeEnabled());
@@ -994,6 +1038,7 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 		const spoken: string[] = [];
 		const releases: (() => void)[] = [];
 		desktop({
+			continuous: continuousStatus({ speak: true }),
 			onCommand: (command, args) => {
 				if (command === "speak_text") {
 					spoken.push((args as { text: string }).text);

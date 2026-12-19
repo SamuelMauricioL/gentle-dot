@@ -27,7 +27,7 @@ const h = vi.hoisted(() => ({
 	continuousReason: undefined as string | undefined,
 	silenceMs: 700,
 	idleMs: 20_000,
-	speak: true,
+	speak: false,
 	continuousSetResult: undefined as undefined | ((args: Record<string, unknown>) => Promise<unknown>),
 }));
 
@@ -115,7 +115,7 @@ beforeEach(() => {
 	h.continuousReason = undefined;
 	h.silenceMs = 700;
 	h.idleMs = 20_000;
-	h.speak = true;
+	h.speak = false;
 	h.continuousSetResult = undefined;
 	h.listeners = new Map();
 	h.state = { ...initialState, connection: "open", agentState: "idle" };
@@ -629,18 +629,32 @@ describe("continuous voice mode (S1, S7)", () => {
 		expect(h.idleMs).toBe(30_000);
 	});
 
-	it("shows Speak replies aloud on by default, turns it off, and follows the returned status", async () => {
+	it("starts with Speak replies aloud unchecked, turns it on, and follows the returned status", async () => {
 		h.continuousEnabled = true;
 		const section = await openContinuous();
 		const speak = within(section).getByLabelText("Speak replies aloud");
 		await waitFor(() => expect(speak).toBeEnabled());
-		expect(speak).toBeChecked();
+		expect(speak).not.toBeChecked();
 		await userEvent.click(speak);
 		await waitFor(() => expect(invoked("voice_continuous_set")).toHaveLength(1));
-		expect(invoked("voice_continuous_set")[0]?.[1]).toEqual({ speak: false });
-		await waitFor(() => expect(speak).not.toBeChecked());
-		expect(h.speak).toBe(false);
+		expect(invoked("voice_continuous_set")[0]?.[1]).toEqual({ speak: true });
+		await waitFor(() => expect(speak).toBeChecked());
+		expect(h.speak).toBe(true);
 		expect(within(section).getByRole("status")).toHaveTextContent("Saved. It applies right away.");
+	});
+
+	it("treats a status without a speak key as unchecked", async () => {
+		h.continuousEnabled = true;
+		const base = h.invoke.getMockImplementation() as (command: string, args?: unknown) => Promise<unknown>;
+		h.invoke = vi.fn(async (command: string, args?: unknown) => {
+			if (command === "voice_continuous_status")
+				return { enabled: true, available: true, silenceMs: 700, idleMs: 20_000 };
+			return base(command, args);
+		});
+		const section = await openContinuous();
+		const speak = within(section).getByLabelText("Speak replies aloud");
+		await waitFor(() => expect(speak).toBeEnabled());
+		expect(speak).not.toBeChecked();
 	});
 
 	it("reflects the speak value the app returns from voice_continuous_set", async () => {

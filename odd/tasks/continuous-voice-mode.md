@@ -145,3 +145,11 @@ Config keys (`~/.gentle-dot/config.json`): `continuous_voice` (bool, false), `co
   speech but still finishes the turn and calls `voice_session_listen`; the mode-off dictation
   read-aloud path is unchanged. Rust tests 691 passed / 4 ignored, clippy exit 0; pnpm typecheck
   clean, full suite 1270 passed / 24 skipped.
+- L17 — User reported continuous mode still spoke after the speak option existed: config.json had no
+  `continuous_speak`, so it fell back to the old default `true` (and the setting had never been
+  saved). Decision: the continuous mode is silent by default — `DEFAULT_CONTINUOUS_SPEAK = false`
+  in Rust, `DEFAULT_SPEAK = false` in the UI and `NO_CONTINUOUS.speak = false`; "Speak replies
+  aloud" now turns speech ON from an unchecked start. Tests: default/missing config is silent,
+  explicit `speak: true` speaks, session still calls `voice_session_listen`; checkbox initial
+  render `checked={continuous?.speak === true}`. cargo test 692 passed / 4 ignored, clippy exit 0;
+  pnpm typecheck clean, full suite 1273 passed / 24 skipped.

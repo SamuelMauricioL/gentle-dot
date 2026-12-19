@@ -458,7 +458,8 @@ impl VoiceInput {
     }
 }
 
-/// The `voice_continuous_status` / `voice_continuous_set` reply (S1, S5, S7).
+/// The `voice_continuous_status` / `voice_continuous_set` reply (S1, S5, S7). `speak` is off by
+/// default until the user turns “Speak replies aloud” on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContinuousStatus {
@@ -2370,6 +2371,7 @@ mod tests {
         assert!(!started.wake_word);
         assert_eq!(started.wake_phrase, crate::config::DEFAULT_WAKE_PHRASE);
         assert_eq!(started.memory, Ok(crate::config::MemoryMode::DEFAULT));
+        assert!(!started.continuous_speak, "a missing config keeps continuous mode silent");
     }
 
     #[test]
@@ -2435,6 +2437,7 @@ mod tests {
         assert_eq!(status.reason.as_deref(), Some(expected.as_str()));
         assert_eq!(status.silence_ms, crate::config::DEFAULT_CONTINUOUS_SILENCE_MS);
         assert_eq!(status.idle_ms, crate::config::DEFAULT_CONTINUOUS_IDLE_MS);
+        assert!(!status.speak, "speak replies is off by default");
 
         let error = wake.continuous_set(Some(true), Some(900), Some(15000), None).unwrap_err();
         assert_eq!(error, expected);
@@ -2455,7 +2458,7 @@ mod tests {
             serde_json::json!({
                 "enabled": true,
                 "available": true,
-                "speak": true,
+                "speak": false,
                 "silenceMs": 900,
                 "idleMs": 30000,
             })
@@ -2479,26 +2482,36 @@ mod tests {
     #[test]
     fn continuous_set_persists_speak_and_serializes_camel_case() {
         let rig = wake_rig("continuous-speak", true);
-        assert!(rig.wake.continuous_status().speak, "speak replies is on by default");
+        assert!(!rig.wake.continuous_status().speak, "speak replies is off by default");
         rig.wake.continuous_set(Some(true), None, None, None).unwrap();
-        let status = rig.wake.continuous_set(None, None, None, Some(false)).unwrap();
-        assert!(!status.speak);
+        let still_default = rig.wake.continuous_status();
+        assert!(!still_default.speak, "enabling the mode keeps replies silent until enabled");
+        let status = rig.wake.continuous_set(None, None, None, Some(true)).unwrap();
+        assert!(status.speak);
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
             serde_json::json!({
                 "enabled": true,
                 "available": true,
-                "speak": false,
+                "speak": true,
                 "silenceMs": 700,
                 "idleMs": 20000,
             })
         );
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(rig.dir.join("config.json")).unwrap()).unwrap();
-        assert_eq!(saved["continuous_speak"], serde_json::json!(false));
+        assert_eq!(saved["continuous_speak"], serde_json::json!(true));
         assert_eq!(saved["continuous_voice"], serde_json::json!(true));
-        assert!(!rig.wake.continuous_status().speak);
-        assert!(rig.wake.continuous_set(None, None, None, Some(true)).unwrap().speak);
+        assert!(rig.wake.continuous_status().speak);
+        assert!(!rig.wake.continuous_set(None, None, None, Some(false)).unwrap().speak);
+    }
+
+    #[test]
+    fn a_config_without_continuous_speak_reports_speak_false() {
+        let dir = scratch("continuous-speak-missing");
+        let parsed = crate::config::parse_config(dir.clone(), None, |_| None);
+        let wake = Wake::new(None, &parsed, Recorder::default().events(), Arc::new(|| None));
+        assert!(!wake.continuous_status().speak);
     }
 
     #[test]

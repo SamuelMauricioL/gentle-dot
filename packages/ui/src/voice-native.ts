@@ -205,7 +205,7 @@ export function stopSpeakingNative(): Promise<void> {
 
 /**
  * Continuous voice mode (S1, S2, S7): whether it is on and usable, and its two timings. Only the
- * desktop app has it; the browser path is unchanged.
+ * desktop app has it; the browser path is unchanged. Replies stay silent unless `speak` is on.
  */
 export interface ContinuousVoiceStatus {
 	enabled: boolean;
@@ -226,7 +226,7 @@ export interface ContinuousVoicePatch {
 const CONTINUOUS_UNAVAILABLE = "Continuous voice mode is not available on this computer.";
 const DEFAULT_SILENCE_MS = 700;
 const DEFAULT_IDLE_MS = 20_000;
-const DEFAULT_SPEAK = true;
+const DEFAULT_SPEAK = false;
 
 function continuousStatusOf(
 	status: Partial<ContinuousVoiceStatus> | undefined | null,

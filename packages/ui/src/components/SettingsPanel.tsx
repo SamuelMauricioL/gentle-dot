@@ -607,7 +607,7 @@ export function SettingsPanel({ close }: { close: () => void }) {
 					<input
 						type="checkbox"
 						aria-label="Speak replies aloud"
-						checked={continuous?.speak !== false}
+						checked={continuous?.speak === true}
 						disabled={continuous === undefined || continuous.available === false || continuousSaving}
 						onChange={(event) => setContinuousSpeak(event.target.checked)}
 					/>
