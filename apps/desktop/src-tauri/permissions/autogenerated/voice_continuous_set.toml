@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-voice-continuous-set"
+description = "Enables the voice_continuous_set command without any pre-configured scope."
+commands.allow = ["voice_continuous_set"]
+
+[[permission]]
+identifier = "deny-voice-continuous-set"
+description = "Denies the voice_continuous_set command without any pre-configured scope."
+commands.deny = ["voice_continuous_set"]

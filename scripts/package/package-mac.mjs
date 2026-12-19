@@ -33,6 +33,7 @@ import {
 	keepsOwnSignature,
 	modeDifferences,
 	parseMacArgs,
+	parseSigningIdentities,
 	resolveMacIdentity,
 	sha256File,
 	tauriReleaseConfig,
@@ -55,11 +56,11 @@ function run(command, args, options = {}) {
 }
 
 
-/** The code signing identities the keychain offers, by common name; empty when none does. */
+/** The code signing identities the keychain offers, by hash and common name; empty when none does. */
 function signingIdentities() {
 	const listed = spawnSync("security", ["find-identity", "-v", "-p", "codesigning"], { encoding: "utf8" });
 	if (listed.status !== 0) return [];
-	return [...listed.stdout.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+	return parseSigningIdentities(listed.stdout);
 }
 
 /** Runs a command, prints what it wrote (codesign reports on stderr), and fails on a non-zero exit. */
@@ -188,10 +189,17 @@ async function main() {
 	const options = parseMacArgs(process.argv.slice(2));
 	// A stable identity is what keeps one designated requirement across builds, and with it the
 	// permissions the user granted (S29.2). Ad hoc is the last resort, never the default.
-	const resolved = resolveMacIdentity(options.requestedIdentity, signingIdentities());
-	options.identity = resolved.identity;
+	const identities = signingIdentities();
+	const resolved = resolveMacIdentity(
+		options.requestedIdentity,
+		identities.map((entry) => entry.name),
+	);
+	// codesign matches a name byte for byte; its keychain hash always signs the picked identity.
+	const signingHash = identities.find((entry) => entry.name === resolved.identity)?.hash;
+	options.identity = signingHash ?? resolved.identity;
+	const identityLabel = identityName(resolved.identity);
 	if (resolved.notice) say(`WARNING: ${resolved.notice}`);
-	else say(`Signing with ${identityName(resolved.identity)} (${resolved.reason})`);
+	else say(`Signing with ${identityLabel} (${resolved.reason})`);
 	assertHostTarget(TARGET);
 	if (options.checkDmg) {
 		checkDmg(resolve(process.env.INIT_CWD ?? process.cwd(), options.checkDmg));
@@ -216,7 +224,7 @@ async function main() {
 	// Tauri copies the signed runtime into the app, signs the app, and builds the DMG from it.
 	// Unless asked, the DMG's Finder window is not scripted (CI): that needs Finder automation.
 	const config = tauriReleaseConfig({ runtime, identity: options.identity });
-	say(`tauri build --bundles app,dmg (release, signing ${identityName(options.identity)})`);
+	say(`tauri build --bundles app,dmg (release, signing ${identityLabel})`);
 	const env = { ...process.env, APPLE_SIGNING_IDENTITY: options.identity };
 	if (options.finderLayout) delete env.CI;
 	else env.CI = "true";
@@ -245,7 +253,7 @@ async function main() {
 	report("hdiutil", ["verify", dmg]);
 	const size = statSync(dmg).size;
 	say(`App: ${app}`);
-	say(`DMG: ${dmg}: ${formatSize(size)} (${size} bytes), signed ${identityName(options.identity)}`);
+	say(`DMG: ${dmg}: ${formatSize(size)} (${size} bytes), signed ${identityLabel}`);
 	if (options.check) checkDmg(dmg);
 }
 

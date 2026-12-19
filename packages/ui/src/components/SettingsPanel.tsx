@@ -14,10 +14,14 @@ import {
 import { deviceLabel, deviceValue, missingChoice } from "../voice-device.ts";
 import { setVoiceLanguage, VOICE_LANGUAGES, voiceLanguage } from "../voice-language.ts";
 import {
+	type ContinuousVoiceStatus,
 	loadVoiceInputOptions,
 	onVoiceDevices,
 	saveVoiceInput,
 	type VoiceInputOptions,
+	VOICE_CONTINUOUS_CHANGED_EVENT,
+	voiceContinuousSet,
+	voiceContinuousStatus,
 } from "../voice-native.ts";
 import "../settings.css";
 
@@ -66,6 +70,12 @@ export function SettingsPanel({ close }: { close: () => void }) {
 	const [wake, setWake] = useState<WakeWord | undefined>(undefined);
 	const [wakeError, setWakeError] = useState<string | undefined>(undefined);
 	const [phrase, setPhrase] = useState("");
+	const [continuous, setContinuous] = useState<ContinuousVoiceStatus | undefined>(undefined);
+	const [continuousSilence, setContinuousSilence] = useState("");
+	const [continuousIdle, setContinuousIdle] = useState("");
+	const [continuousSaving, setContinuousSaving] = useState(false);
+	const [continuousSaved, setContinuousSaved] = useState(false);
+	const [continuousError, setContinuousError] = useState<string | undefined>(undefined);
 	const mac = isMac();
 	const show = (accelerator: string) => formatShortcut(accelerator, mac);
 
@@ -92,6 +102,93 @@ export function SettingsPanel({ close }: { close: () => void }) {
 	const [memoryReason, setMemoryReason] = useState<string | undefined>(undefined);
 	const live = useRef(true);
 	const prompt = useRef<HTMLSpanElement>(null);
+
+	const applyContinuous = useCallback((status: ContinuousVoiceStatus) => {
+		setContinuous(status);
+		setContinuousSilence(String(status.silenceMs));
+		setContinuousIdle(String(status.idleMs));
+	}, []);
+
+	const setContinuousMode = useCallback(
+		(enabled: boolean) => {
+			setContinuousError(undefined);
+			setContinuousSaved(false);
+			setContinuousSaving(true);
+			voiceContinuousSet({ enabled }).then(
+				(status) => {
+					if (!live.current) return;
+					applyContinuous(status);
+					window.dispatchEvent(new Event(VOICE_CONTINUOUS_CHANGED_EVENT));
+					setContinuousSaving(false);
+					setContinuousSaved(true);
+				},
+				(error: unknown) => {
+					if (!live.current) return;
+					setContinuousError(
+						reasonOf(error, "Gentle Dot could not change continuous voice mode."),
+					);
+					setContinuousSaving(false);
+				},
+			);
+		},
+		[applyContinuous],
+	);
+
+	const saveContinuousTimings = useCallback(() => {
+		const silenceMs = Number(continuousSilence);
+		const idleMs = Number(continuousIdle);
+		if (
+			!continuousSilence.trim() ||
+			!continuousIdle.trim() ||
+			!Number.isFinite(silenceMs) ||
+			!Number.isFinite(idleMs) ||
+			silenceMs <= 0 ||
+			idleMs <= 0
+		) {
+			setContinuousError("Choose positive times in milliseconds.");
+			return;
+		}
+		setContinuousError(undefined);
+		setContinuousSaved(false);
+		setContinuousSaving(true);
+		voiceContinuousSet({ silenceMs, idleMs }).then(
+			(status) => {
+				if (!live.current) return;
+				applyContinuous(status);
+				window.dispatchEvent(new Event(VOICE_CONTINUOUS_CHANGED_EVENT));
+				setContinuousSaving(false);
+				setContinuousSaved(true);
+			},
+			(error: unknown) => {
+				if (!live.current) return;
+				setContinuousError(reasonOf(error, "Gentle Dot could not change continuous voice mode."));
+				setContinuousSaving(false);
+			},
+		);
+	}, [continuousSilence, continuousIdle, applyContinuous]);
+
+	const setContinuousSpeak = useCallback(
+		(speak: boolean) => {
+			setContinuousError(undefined);
+			setContinuousSaved(false);
+			setContinuousSaving(true);
+			voiceContinuousSet({ speak }).then(
+				(status) => {
+					if (!live.current) return;
+					applyContinuous(status);
+					window.dispatchEvent(new Event(VOICE_CONTINUOUS_CHANGED_EVENT));
+					setContinuousSaving(false);
+					setContinuousSaved(true);
+				},
+				(error: unknown) => {
+					if (!live.current) return;
+					setContinuousError(reasonOf(error, "Gentle Dot could not change continuous voice mode."));
+					setContinuousSaving(false);
+				},
+			);
+		},
+		[applyContinuous],
+	);
 
 	useEffect(() => {
 		live.current = true;
@@ -179,6 +276,17 @@ export function SettingsPanel({ close }: { close: () => void }) {
 			stopListening?.();
 		};
 	}, []);
+
+	useEffect(() => {
+		if (!isTauri()) return;
+		let alive = true;
+		void voiceContinuousStatus().then((status) => {
+			if (alive) applyContinuous(status);
+		});
+		return () => {
+			alive = false;
+		};
+	}, [applyContinuous]);
 
 	const setWakeWord = useCallback((enabled: boolean) => {
 		invoke<WakeWord>("wake_word_set", { enabled }).then(
@@ -470,6 +578,88 @@ export function SettingsPanel({ close }: { close: () => void }) {
 				{wakeError ? (
 					<p className="settings-error" role="alert">
 						{wakeError}
+					</p>
+				) : null}
+			</section>
+
+			<section className="provider-section" aria-labelledby="settings-continuous-voice">
+				<h3 id="settings-continuous-voice">Continuous voice mode</h3>
+				<p className="muted">
+					Keep a conversation going: after each spoken reply the assistant listens again. Off by
+					default.
+				</p>
+				<label>
+					<input
+						type="checkbox"
+						aria-label="Continuous voice mode"
+						checked={continuous?.enabled === true}
+						disabled={continuous === undefined || continuous.available === false || continuousSaving}
+						onChange={(event) => setContinuousMode(event.target.checked)}
+					/>
+					<span>Enable continuous voice mode</span>
+				</label>
+				{continuous?.available === false ? (
+					<p className="settings-hint muted">
+						{continuous.reason ?? "Continuous voice mode is not available on this computer."}
+					</p>
+				) : null}
+				<label>
+					<input
+						type="checkbox"
+						aria-label="Speak replies aloud"
+						checked={continuous?.speak === true}
+						disabled={continuous === undefined || continuous.available === false || continuousSaving}
+						onChange={(event) => setContinuousSpeak(event.target.checked)}
+					/>
+					<span>Speak replies aloud</span>
+				</label>
+				{continuous?.enabled === true ? (
+					<>
+						<label className="settings-phrase">
+							<span>End-of-turn silence (ms)</span>
+							<input
+								type="number"
+								aria-label="End-of-turn silence (ms)"
+								min={100}
+								step={100}
+								value={continuousSilence}
+								disabled={continuousSaving}
+								onChange={(event) => setContinuousSilence(event.target.value)}
+							/>
+						</label>
+						<label className="settings-phrase">
+							<span>Idle close (ms)</span>
+							<input
+								type="number"
+								aria-label="Idle close (ms)"
+								min={1000}
+								step={1000}
+								value={continuousIdle}
+								disabled={continuousSaving}
+								onChange={(event) => setContinuousIdle(event.target.value)}
+							/>
+						</label>
+						<button
+							type="button"
+							disabled={
+								continuousSaving ||
+								(Number(continuousSilence) === continuous.silenceMs &&
+									Number(continuousIdle) === continuous.idleMs)
+							}
+							onClick={() => saveContinuousTimings()}
+						>
+							Save timings
+						</button>
+					</>
+				) : null}
+				{continuousSaved ? (
+					<p className="settings-ok" role="status">
+						Saved. It applies right away.
+					</p>
+				) : null}
+				{continuousError ? (
+					<p className="settings-error" role="alert">
+						{continuousError}
 					</p>
 				) : null}
 			</section>

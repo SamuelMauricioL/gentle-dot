@@ -13,6 +13,7 @@ import {
 	nodeArchiveName,
 	nodeVersion,
 	parseArgs,
+	parseSigningIdentities,
 	pickSigningIdentity,
 	resolveMacIdentity,
 	symlinksIn,
@@ -139,6 +140,17 @@ describe("macOS signing identity", () => {
 		expect(pickSigningIdentity([LOCAL_IDENTITY, "Someone Else"]).identity).toBe(LOCAL_IDENTITY);
 		expect(pickSigningIdentity(["Someone Else"]).identity).toBe("Someone Else");
 		expect(pickSigningIdentity([]).identity).toBe("-");
+	});
+
+	it("reads each identity's hash with its name from the keychain listing", () => {
+		const listed = `  1) 09BE27D8C54A7D29B751D29CAE9E3924891A0AA7 "Apple Development: Stephany Gómez Ramírez (SQ3C27W3CA)"\n     1 valid identities found\n`;
+		expect(parseSigningIdentities(listed)).toEqual([
+			{
+				hash: "09BE27D8C54A7D29B751D29CAE9E3924891A0AA7",
+				name: "Apple Development: Stephany Gómez Ramírez (SQ3C27W3CA)",
+			},
+		]);
+		expect(parseSigningIdentities("")).toEqual([]);
 	});
 
 	it("keeps what was asked for, and only falls back to ad hoc with a warning", () => {

@@ -12,7 +12,7 @@
 //! (`start_woken`, S6).
 
 use super::wake::WakeWord;
-use super::{audio, locale, AudioSink, Authorization, Events, Listener, Microphone, NativeAudio, Recognition, Recognizer, SinkSlot, Stream, Transcript};
+use super::{audio, locale, AudioSink, Authorization, Events, Listener, Microphone, NativeAudio, Recognition, Recognizer, SessionEvent, SinkSlot, Stream, Transcript};
 use super::{VoiceError, VoiceEvent, VoiceStatus};
 use crate::computer::Clock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,6 +88,11 @@ struct Inner {
     /// How long a capture may deliver nothing before it is replaced, shortened so a test does not
     /// wait a second.
     capture_dead_ms: AtomicU64,
+    /// Allocates ids for continuous session turns, so late results from an earlier turn are
+    /// ignored when the next one starts (S3).
+    next_turn: AtomicU64,
+    /// The final-transcript timeout, shared with the session finalize worker.
+    final_timeout_ms: AtomicU64,
 }
 
 /// The microphone the machine owns: one engine, its tap, and the count of buffers it delivered.
@@ -125,6 +130,95 @@ enum State {
     Starting { recording: u64, cancelled: bool, failure: Option<String> },
     Recording(Session),
     Stopping(Session),
+    /// A continuous session is opening (permissions, locale, first recognition, the capture).
+    SessionStarting { turn: u64, cancelled: bool, failure: Option<String> },
+    /// A continuous session owns the one capture and cycles Listening -> Waiting (S3, S6).
+    Session(ContinuousSession),
+}
+
+struct ContinuousSession {
+    next_note: u64,
+    events: Events,
+    locale: String,
+    device: Option<String>,
+    silence_ms: u64,
+    idle_ms: u64,
+    phase: Phase,
+}
+
+enum Phase {
+    Listening(Turn),
+    Finalizing(Finishing),
+    StartingListen { turn: u64 },
+    Waiting,
+}
+
+struct Turn {
+    sink_id: u64,
+    feed: Arc<Mutex<Feed>>,
+    transcript: String,
+    last_level_ms: Option<u64>,
+    peak: f32,
+    vad: ContinuousVad,
+}
+
+struct Finishing {
+    sink_id: u64,
+    feed: Arc<Mutex<Feed>>,
+    transcript: String,
+    final_text: Option<String>,
+}
+
+enum VadAction {
+    None,
+    EndTurn,
+    Idle,
+}
+
+/// Energy VAD for continuous turns (S4, S8): any speech followed by `silence_ms` of silence ends
+/// the turn; `idle_ms` without ever hearing speech closes the session.
+struct ContinuousVad {
+    speech_detected: bool,
+    silence_ms: u64,
+    heard_ms: u64,
+    floor: f32,
+}
+
+impl ContinuousVad {
+    fn new() -> Self {
+        ContinuousVad { speech_detected: false, silence_ms: 0, heard_ms: 0, floor: SPEECH_MIN_RMS }
+    }
+
+    fn accept(&mut self, samples: &[f32], silence_ms: u64, idle_ms: u64) -> VadAction {
+        let chunk_ms = samples.len() as u64 * 1_000 / u64::from(audio::SAMPLE_RATE);
+        self.heard_ms += chunk_ms;
+        let rms = audio::rms(samples);
+        if rms < self.floor {
+            self.floor = rms.max(1e-6);
+        } else {
+            self.floor = (self.floor * FLOOR_RISE).min(FLOOR_MAX);
+        }
+        let speech = rms >= (self.floor * SPEECH_OVER_FLOOR).max(SPEECH_MIN_RMS);
+        if speech {
+            self.speech_detected = true;
+            self.silence_ms = 0;
+        } else {
+            self.silence_ms += chunk_ms;
+        }
+        if self.speech_detected && self.silence_ms >= silence_ms {
+            return VadAction::EndTurn;
+        }
+        if !self.speech_detected && self.heard_ms >= idle_ms {
+            return VadAction::Idle;
+        }
+        VadAction::None
+    }
+}
+
+enum SessionEffect {
+    Push { feed: Arc<Mutex<Feed>>, level: Option<(Events, VoiceEvent)> },
+    Finalize { feed: Arc<Mutex<Feed>>, level: Option<(Events, VoiceEvent)> },
+    Idle { session: ContinuousSession, level: Option<(Events, VoiceEvent)> },
 }
 
 /// Waiting for the wake word on the machine's capture, so the detector reads the microphone the app
@@ -236,7 +330,7 @@ impl Feed {
 impl State {
     fn recording(&self) -> Option<u64> {
         match self {
-            State::Idle { .. } => None,
+            State::Idle { .. } | State::SessionStarting { .. } | State::Session(_) => None,
             State::Starting { recording, .. } => Some(*recording),
             State::Recording(session) | State::Stopping(session) => Some(session.recording),
         }
@@ -318,6 +412,8 @@ impl Voice {
             next_listen: AtomicU64::new(0),
             capture: Mutex::new(None),
             capture_dead_ms: AtomicU64::new(CAPTURE_DEAD_MS),
+            next_turn: AtomicU64::new(0),
+            final_timeout_ms: AtomicU64::new(FINAL_TIMEOUT.as_millis() as u64),
         };
         Voice { inner: Arc::new(inner), final_timeout: FINAL_TIMEOUT }
     }
@@ -435,7 +531,13 @@ impl Voice {
 
     pub fn with_final_timeout(mut self, timeout: Duration) -> Self {
         self.final_timeout = timeout;
+        self.inner.final_timeout_ms.store(timeout.as_millis() as u64, Ordering::SeqCst);
         self
+    }
+
+    /// Whether an engine is selected and can run at all, apart from permissions (S5, S7).
+    pub fn engine_available(&self) -> Result<(), VoiceError> {
+        self.inner.recognizer.engine_available()
     }
 
     /// How many buffers the one capture has delivered since it opened, whoever its sink is (T9): the
@@ -472,14 +574,25 @@ impl Voice {
         matches!(&*lock(&self.inner.state), State::Starting { .. })
     }
 
-    /// Whether the microphone is held at all: recording, stopping or starting. `arm` refuses
-    /// anything but idle, and an arm that answers Busy is not a device problem.
+    /// Whether the microphone is held at all: recording, stopping, starting, or a continuous
+    /// session. `arm` refuses anything but idle, and an arm that answers Busy is not a device
+    /// problem.
     pub fn busy(&self) -> bool {
-        self.recording() || self.starting()
+        self.recording() || self.starting() || self.session_active()
     }
 
     pub fn recording(&self) -> bool {
         matches!(&*lock(&self.inner.state), State::Recording(_) | State::Stopping(_))
+    }
+
+    /// Whether a continuous session is active or opening (S3).
+    pub fn session_active(&self) -> bool {
+        matches!(&*lock(&self.inner.state), State::Session(_) | State::SessionStarting { .. })
+    }
+
+    /// Whether a continuous session is in its Waiting phase (the assistant is speaking, S6).
+    pub fn session_waiting(&self) -> bool {
+        matches!(&*lock(&self.inner.state), State::Session(session) if matches!(session.phase, Phase::Waiting))
     }
 
     /// Whether voice input can work, without prompting: a permission the user denied, or no
@@ -510,6 +623,155 @@ impl Voice {
     /// the automatic stop, which reports through `listen` (S6).
     pub fn start_woken(&self, requested: Option<&str>, device: Option<&str>, events: Events, listen: ListenEvents) -> Result<(), VoiceError> {
         self.begin(requested, device, events, Some(Woken { listen, stop: AutoStop::new() }))
+    }
+
+    /// Opens a continuous session on the machine's one capture (S3, S4, S6): Listening starts
+    /// immediately, and the session cycles through Waiting until `session_listen` or `stop_session`.
+    pub fn start_session(
+        &self,
+        requested: Option<&str>,
+        device: Option<&str>,
+        silence_ms: u64,
+        idle_ms: u64,
+        events: Events,
+    ) -> Result<(), VoiceError> {
+        // The detector gives the audio to the session by pointing the one capture at it (T9).
+        self.disarm();
+        let (next_note, turn) = {
+            let mut state = lock(&self.inner.state);
+            let State::Idle { next, .. } = &mut *state else { return Err(VoiceError::Busy) };
+            let next_note = *next;
+            let turn = self.inner.next_turn.fetch_add(1, Ordering::SeqCst);
+            *state = State::SessionStarting { turn, cancelled: false, failure: None };
+            (next_note, turn)
+        };
+        let sink = Sink { inner: Arc::downgrade(&self.inner), recording: turn };
+        let begun = self.prepare(requested, turn).and_then(|locale| {
+            let mut recognition = self.inner.recognizer.begin(&locale, sink.clone())?;
+            match self.ensure_capture(device) {
+                Ok(()) => Ok((locale, recognition)),
+                Err(error) => {
+                    recognition.cancel();
+                    Err(error)
+                }
+            }
+        });
+        let mut state = lock(&self.inner.state);
+        let State::SessionStarting { cancelled, failure, .. } =
+            std::mem::replace(&mut *state, State::Idle { next: next_note, armed: None })
+        else {
+            unreachable!("only start_session leaves SessionStarting");
+        };
+        let (locale, recognition) = match begun {
+            Ok(begun) if !cancelled && failure.is_none() => begun,
+            Ok((_, mut recognition)) => {
+                recognition.cancel();
+                let error = if cancelled { VoiceError::Cancelled } else { VoiceError::Failed(failure.unwrap_or_default()) };
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let feed = Arc::new(Mutex::new(Feed { recognition, open: true }));
+        let session = ContinuousSession {
+            next_note,
+            events: events.clone(),
+            locale,
+            device: device.map(str::to_string),
+            silence_ms,
+            idle_ms,
+            phase: Phase::Listening(Turn {
+                sink_id: turn,
+                feed,
+                transcript: String::new(),
+                last_level_ms: None,
+                peak: 0.0,
+                vad: ContinuousVad::new(),
+            }),
+        };
+        select(&self.inner, Some(AudioSink::Recording(sink)));
+        *state = State::Session(session);
+        drop(state);
+        events(VoiceEvent::Session(SessionEvent::listening()));
+        Ok(())
+    }
+
+    /// After a reply finished speaking (S3, S6): starts a fresh recognition on the same capture
+    /// and goes back to Listening.
+    pub fn session_listen(&self) -> Result<(), VoiceError> {
+        let (turn_id, locale, device) = {
+            let mut state = lock(&self.inner.state);
+            let State::Session(session) = &mut *state else {
+                return Err(VoiceError::Failed("Continuous voice mode is not active.".into()));
+            };
+            if !matches!(session.phase, Phase::Waiting) {
+                return Err(VoiceError::Failed("Continuous voice mode is not waiting for the next turn.".into()));
+            }
+            let turn = self.inner.next_turn.fetch_add(1, Ordering::SeqCst);
+            session.phase = Phase::StartingListen { turn };
+            (turn, session.locale.clone(), session.device.clone())
+        };
+        let sink = Sink { inner: Arc::downgrade(&self.inner), recording: turn_id };
+        let begun = self.ensure_capture(device.as_deref()).and_then(|()| self.inner.recognizer.begin(&locale, sink.clone()));
+        let (result, events) = {
+            let mut state = lock(&self.inner.state);
+            match (&mut *state, begun) {
+                (State::Session(session), Ok(recognition))
+                    if matches!(session.phase, Phase::StartingListen { turn } if turn == turn_id) =>
+                {
+                    let feed = Arc::new(Mutex::new(Feed { recognition, open: true }));
+                    session.phase = Phase::Listening(Turn {
+                        sink_id: turn_id,
+                        feed,
+                        transcript: String::new(),
+                        last_level_ms: None,
+                        peak: 0.0,
+                        vad: ContinuousVad::new(),
+                    });
+                    select(&self.inner, Some(AudioSink::Recording(sink)));
+                    (Ok(()), Some(session.events.clone()))
+                }
+                (State::Session(session), Err(error))
+                    if matches!(session.phase, Phase::StartingListen { turn } if turn == turn_id) =>
+                {
+                    session.phase = Phase::Waiting;
+                    (Err(error), None)
+                }
+                (_, Ok(mut recognition)) => {
+                    recognition.cancel();
+                    (Err(VoiceError::Cancelled), None)
+                }
+                (_, Err(error)) => (Err(error), None),
+            }
+        };
+        if let Some(events) = events {
+            events(VoiceEvent::Session(SessionEvent::listening()));
+        }
+        result
+    }
+
+    /// Closes the active session immediately (S8): kills any in-flight recognition, detaches the
+    /// capture and emits `voice://session` with `reason` ("user", "idle", "disabled", ...).
+    pub fn stop_session(&self, reason: &str) -> Result<(), VoiceError> {
+        let taken = {
+            let mut state = lock(&self.inner.state);
+            match &mut *state {
+                State::SessionStarting { cancelled, .. } => {
+                    *cancelled = true;
+                    return Ok(());
+                }
+                State::Session(_) => {
+                    let old = std::mem::replace(&mut *state, State::Idle { next: 0, armed: None });
+                    let State::Session(session) = old else { unreachable!() };
+                    *state = State::Idle { next: session.next_note, armed: None };
+                    Some(session)
+                }
+                _ => None,
+            }
+        };
+        if let Some(session) = taken {
+            finish_close(&self.inner, session, reason);
+        }
+        Ok(())
     }
 
     fn begin(&self, requested: Option<&str>, device: Option<&str>, events: Events, woken: Option<Woken>) -> Result<(), VoiceError> {
@@ -576,8 +838,9 @@ impl Voice {
     }
 
     fn still_starting(&self, recording: u64) -> Result<(), VoiceError> {
-        match *lock(&self.inner.state) {
-            State::Starting { recording: r, cancelled: false, .. } if r == recording => Ok(()),
+        match &*lock(&self.inner.state) {
+            State::Starting { recording: r, cancelled: false, .. } if *r == recording => Ok(()),
+            State::SessionStarting { turn, cancelled: false, .. } if *turn == recording => Ok(()),
             _ => Err(VoiceError::Cancelled),
         }
     }
@@ -643,7 +906,7 @@ impl Voice {
         let mut state = lock(&self.inner.state);
         match &mut *state {
             State::Idle { .. } => Ok(()),
-            State::Starting { cancelled, .. } => {
+            State::Starting { cancelled, .. } | State::SessionStarting { cancelled, .. } => {
                 *cancelled = true;
                 Ok(())
             }
@@ -657,6 +920,134 @@ impl Voice {
                 discard(&self.inner, session);
                 Ok(())
             }
+            State::Session(_) => {
+                let old = std::mem::replace(&mut *state, State::Idle { next: 0, armed: None });
+                let State::Session(session) = old else { unreachable!() };
+                *state = State::Idle { next: session.next_note, armed: None };
+                drop(state);
+                finish_close(&self.inner, session, "cancelled");
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Closes a session outside the state lock: detaches the capture, cancels the recognition in
+/// flight, wakes any finalize waiter and reports the close (S8).
+fn finish_close(inner: &Inner, session: ContinuousSession, reason: &str) {
+    select(inner, None);
+    match &session.phase {
+        Phase::Listening(turn) => lock(&turn.feed).cancel(),
+        Phase::Finalizing(fin) => lock(&fin.feed).cancel(),
+        Phase::StartingListen { .. } | Phase::Waiting => {}
+    }
+    inner.changed.notify_all();
+    (session.events)(VoiceEvent::Session(SessionEvent::closed(reason)));
+}
+
+/// Finishes the turn's recognition off the audio thread, waits for its final text (or falls back
+/// to the last partial on timeout), then moves the session to Waiting (S4, S6).
+fn finalize_turn(inner: Arc<Inner>, sink_id: u64, feed: Arc<Mutex<Feed>>) {
+    let timeout = {
+        let mut feed_guard = lock(&feed);
+        feed_guard.finish();
+        feed_guard.recognition.final_timeout().unwrap_or_else(|| {
+            Duration::from_millis(inner.final_timeout_ms.load(Ordering::SeqCst))
+        })
+    };
+    let deadline = Instant::now() + timeout;
+    let mut state = lock(&inner.state);
+    loop {
+        let State::Session(session) = &*state else { return };
+        let Phase::Finalizing(fin) = &session.phase else { return };
+        if fin.sink_id != sink_id {
+            return;
+        }
+        if fin.final_text.is_some() {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        state = inner
+            .changed
+            .wait_timeout(state, deadline - now)
+            .map(|(state, _)| state)
+            .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+    }
+    let (text, events, answered) = match &mut *state {
+        State::Session(session) => match &mut session.phase {
+            Phase::Finalizing(fin) if fin.sink_id == sink_id => {
+                let answered = fin.final_text.is_some();
+                let final_text = fin.final_text.as_deref().map(str::trim).filter(|text| !text.is_empty());
+                let text = final_text.map(|text| text.to_string()).unwrap_or_else(|| fin.transcript.trim().to_string());
+                session.phase = Phase::Waiting;
+                (text, session.events.clone(), answered)
+            }
+            _ => return,
+        },
+        _ => return,
+    };
+    drop(state);
+    if text.is_empty() {
+        lock(&feed).cancel();
+        let voice = Voice {
+            inner: inner.clone(),
+            final_timeout: Duration::from_millis(inner.final_timeout_ms.load(Ordering::SeqCst)),
+        };
+        let _ = voice.session_listen();
+        return;
+    }
+    if !answered {
+        lock(&feed).cancel();
+    }
+    events(VoiceEvent::Transcript(text));
+    events(VoiceEvent::Session(SessionEvent::waiting()));
+}
+
+/// Runs the continuous VAD on one audio chunk and transitions the phase as needed.
+fn session_capture(inner: &Arc<Inner>, state: &mut State, sink_id: u64, samples: &[f32]) -> Option<SessionEffect> {
+    let State::Session(session) = state else { return None };
+    let (action, level) = {
+        let Phase::Listening(turn) = &mut session.phase else { return None };
+        if turn.sink_id != sink_id {
+            return None;
+        }
+        turn.peak = turn.peak.max(audio::rms(samples));
+        let now = inner.clock.now_ms();
+        let due = turn.last_level_ms.is_none_or(|last| now.saturating_sub(last) >= LEVEL_INTERVAL_MS);
+        let level = due.then(|| {
+            turn.last_level_ms = Some(now);
+            let level = audio::level(std::mem::take(&mut turn.peak));
+            (session.events.clone(), VoiceEvent::Level(level))
+        });
+        let action = turn.vad.accept(samples, session.silence_ms, session.idle_ms);
+        (action, level)
+    };
+    match action {
+        VadAction::None => {
+            let Phase::Listening(turn) = &session.phase else { unreachable!() };
+            Some(SessionEffect::Push { feed: turn.feed.clone(), level })
+        }
+        VadAction::EndTurn => {
+            let phase = std::mem::replace(&mut session.phase, Phase::Waiting);
+            let Phase::Listening(turn) = phase else { unreachable!() };
+            let feed = turn.feed;
+            session.phase = Phase::Finalizing(Finishing {
+                sink_id: turn.sink_id,
+                feed: feed.clone(),
+                transcript: turn.transcript,
+                final_text: None,
+            });
+            Some(SessionEffect::Finalize { feed, level })
+        }
+        VadAction::Idle => {
+            let old = std::mem::replace(state, State::Idle { next: 0, armed: None });
+            let State::Session(session) = old else { unreachable!() };
+            let next = session.next_note;
+            *state = State::Idle { next, armed: None };
+            Some(SessionEffect::Idle { session, level })
         }
     }
 }
@@ -684,51 +1075,127 @@ impl Sink {
 
     fn capture(&self, samples: &[f32], native: Option<&NativeAudio>) {
         let Some(inner) = self.inner.upgrade() else { return };
-        let (feed, level, silent) = {
+        let mut level_event: Option<(Events, VoiceEvent)> = None;
+        let mut feed_to_push: Option<Arc<Mutex<Feed>>> = None;
+        let mut finalize_feed: Option<Arc<Mutex<Feed>>> = None;
+        let mut silent: Option<ListenEvents> = None;
+        let mut idle_session: Option<ContinuousSession> = None;
+        {
             let mut state = lock(&inner.state);
-            let State::Recording(session) = &mut *state else { return };
-            if session.recording != self.recording {
-                return;
+            if matches!(&*state, State::Session(_)) {
+                if let Some(effect) = session_capture(&inner, &mut state, self.recording, samples) {
+                    match effect {
+                        SessionEffect::Push { feed, level } => {
+                            feed_to_push = Some(feed);
+                            level_event = level;
+                        }
+                        SessionEffect::Finalize { feed, level } => {
+                            finalize_feed = Some(feed);
+                            level_event = level;
+                        }
+                        SessionEffect::Idle { session, level } => {
+                            idle_session = Some(session);
+                            level_event = level;
+                        }
+                    }
+                }
+            } else {
+                let State::Recording(session) = &mut *state else { return };
+                if session.recording != self.recording {
+                    return;
+                }
+                session.peak = session.peak.max(audio::rms(samples));
+                let now = inner.clock.now_ms();
+                let due = session.last_level_ms.is_none_or(|last| now.saturating_sub(last) >= LEVEL_INTERVAL_MS);
+                let level = due.then(|| {
+                    session.last_level_ms = Some(now);
+                    let level = audio::level(std::mem::take(&mut session.peak));
+                    (session.events.clone(), VoiceEvent::Level(level))
+                });
+                // The automatic stop is only for the note the wake word started (S6).
+                silent = session.woken.as_mut().and_then(|woken| woken.stop.accept(samples).then(|| woken.listen.clone()));
+                level_event = level;
+                feed_to_push = Some(session.feed.clone());
             }
-            session.peak = session.peak.max(audio::rms(samples));
-            let now = inner.clock.now_ms();
-            let due = session.last_level_ms.is_none_or(|last| now.saturating_sub(last) >= LEVEL_INTERVAL_MS);
-            let level = due.then(|| {
-                session.last_level_ms = Some(now);
-                let level = audio::level(std::mem::take(&mut session.peak));
-                (session.events.clone(), VoiceEvent::Level(level))
-            });
-            // The automatic stop is only for the note the wake word started (S6).
-            let silent = session.woken.as_mut().and_then(|woken| {
-                woken.stop.accept(samples).then(|| woken.listen.clone())
-            });
-            (session.feed.clone(), level, silent)
-        };
-        if let Some((events, level)) = level {
+        }
+        if let Some((events, level)) = level_event {
             events(level);
         }
         if let Some(listen) = silent {
             // Stopping the note waits for the final transcript: never on the audio thread.
             std::thread::spawn(move || listen(ListenEvent::Silent));
         }
-        lock(&feed).push(samples, native);
+        if let Some(session) = idle_session {
+            // Closing a session detaches the capture and re-arms the detector: never on the audio thread.
+            let inner = inner.clone();
+            std::thread::spawn(move || finish_close(&inner, session, "idle"));
+            return;
+        }
+        if let Some(feed) = &feed_to_push {
+            lock(feed).push(samples, native);
+        }
+        if let Some(feed) = finalize_feed {
+            lock(&feed).push(samples, native);
+            let sink_id = self.recording;
+            std::thread::spawn(move || finalize_turn(inner, sink_id, feed));
+        }
     }
 
     /// The text so far.
     pub fn partial(&self, text: &str) {
-        self.update(|session| {
-            session.transcript = text.to_string();
-            Some(VoiceEvent::Partial(text.to_string()))
-        });
+        let Some(inner) = self.inner.upgrade() else { return };
+        let (events, event) = {
+            let mut state = lock(&inner.state);
+            match &mut *state {
+                State::Session(session) => match &mut session.phase {
+                    Phase::Listening(turn) if turn.sink_id == self.recording => {
+                        turn.transcript = text.to_string();
+                        (session.events.clone(), Some(VoiceEvent::Partial(text.to_string())))
+                    }
+                    Phase::Finalizing(fin) if fin.sink_id == self.recording => {
+                        fin.transcript = text.to_string();
+                        (session.events.clone(), None)
+                    }
+                    _ => return,
+                },
+                State::Recording(session) | State::Stopping(session) if session.recording == self.recording => {
+                    session.transcript = text.to_string();
+                    (session.events.clone(), Some(VoiceEvent::Partial(text.to_string())))
+                }
+                _ => return,
+            }
+        };
+        inner.changed.notify_all();
+        if let Some(event) = event {
+            events(event);
+        }
     }
 
     /// The final text: it resolves `stop`, or waits for it.
     pub fn finished(&self, text: &str) {
-        self.update(|session| {
-            session.transcript = text.to_string();
-            session.final_text = Some(text.to_string());
-            None
-        });
+        let Some(inner) = self.inner.upgrade() else { return };
+        {
+            let mut state = lock(&inner.state);
+            match &mut *state {
+                State::Session(session) => match &mut session.phase {
+                    Phase::Finalizing(fin) if fin.sink_id == self.recording => {
+                        if !text.trim().is_empty() {
+                            fin.transcript = text.to_string();
+                        }
+                        fin.final_text = Some(text.to_string());
+                    }
+                    _ => return,
+                },
+                State::Recording(session) | State::Stopping(session) if session.recording == self.recording => {
+                    if !text.trim().is_empty() {
+                        session.transcript = text.to_string();
+                    }
+                    session.final_text = Some(text.to_string());
+                }
+                _ => return,
+            }
+        }
+        inner.changed.notify_all();
     }
 
     /// A failure. While recording it is reported and ends the recording; while stopping, `stop`
@@ -736,8 +1203,41 @@ impl Sink {
     pub fn failed(&self, message: &str) {
         let Some(inner) = self.inner.upgrade() else { return };
         let mut state = lock(&inner.state);
+        if matches!(&*state, State::Session(_)) {
+            let listening = match &mut *state {
+                State::Session(session) => match &mut session.phase {
+                    Phase::Finalizing(fin) if fin.sink_id == self.recording => {
+                        if fin.final_text.is_none() {
+                            fin.final_text = Some(fin.transcript.clone());
+                        }
+                        drop(state);
+                        inner.changed.notify_all();
+                        return;
+                    }
+                    Phase::Listening(turn) if turn.sink_id == self.recording => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !listening {
+                return;
+            }
+            let old = std::mem::replace(&mut *state, State::Idle { next: 0, armed: None });
+            let State::Session(session) = old else { unreachable!() };
+            let next = session.next_note;
+            *state = State::Idle { next, armed: None };
+            drop(state);
+            inner.changed.notify_all();
+            (session.events)(VoiceEvent::Error(message.to_string()));
+            let inner_thread = inner.clone();
+            std::thread::spawn(move || finish_close(&inner_thread, session, "error"));
+            return;
+        }
         match &mut *state {
             State::Starting { recording, failure, .. } if *recording == self.recording => {
+                failure.get_or_insert_with(|| message.to_string());
+            }
+            State::SessionStarting { turn, failure, .. } if *turn == self.recording => {
                 failure.get_or_insert_with(|| message.to_string());
             }
             State::Stopping(session) if session.recording == self.recording => {
@@ -763,22 +1263,6 @@ impl Sink {
                 discard(&inner, session);
             }
             _ => {}
-        }
-    }
-
-    fn update(&self, change: impl FnOnce(&mut Session) -> Option<VoiceEvent>) {
-        let Some(inner) = self.inner.upgrade() else { return };
-        let (events, event) = {
-            let mut state = lock(&inner.state);
-            let (State::Recording(session) | State::Stopping(session)) = &mut *state else { return };
-            if session.recording != self.recording {
-                return;
-            }
-            (session.events.clone(), change(session))
-        };
-        inner.changed.notify_all();
-        if let Some(event) = event {
-            events(event);
         }
     }
 }
@@ -822,6 +1306,32 @@ mod tests {
             self.voice.arm(None, wake.clone(), self.listenings.events())
         }
 
+        fn session_start(&self, silence_ms: u64, idle_ms: u64) -> Result<(), VoiceError> {
+            self.voice.start_session(None, None, silence_ms, idle_ms, self.recorder.events())
+        }
+
+        fn session_events(&self) -> Vec<SessionEvent> {
+            self.recorder
+                .seen()
+                .into_iter()
+                .filter_map(|event| match event {
+                    VoiceEvent::Session(session) => Some(session),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn transcripts(&self) -> Vec<String> {
+            self.recorder
+                .seen()
+                .into_iter()
+                .filter_map(|event| match event {
+                    VoiceEvent::Transcript(text) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        }
+
         /// Feeds the microphone's tap: 10 ms chunks of a constant level, so rms == `level`.
         fn feed(&self, level: f32, ms: u64) {
             let sink = self.mic.sink();
@@ -829,6 +1339,14 @@ mod tests {
                 sink.audio(&[level; 160]);
             }
         }
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(done(), "{what}");
     }
 
     #[test]
@@ -1363,5 +1881,176 @@ mod tests {
         // Speech without a pause: nothing but the cap ends this note.
         rig.feed(SPEECH, MAX_RECORDING_MS + 100);
         assert_eq!(rig.listenings.wait_for(1), vec![ListenEvent::Silent]);
+    }
+
+    #[test]
+    fn a_continuous_session_cycles_two_turns_on_one_capture() {
+        let rig = granted();
+        rig.recognizer.saying_each(&[" primera ", " segunda "]);
+        rig.session_start(300, 5_000).unwrap();
+        assert!(rig.voice.session_active());
+        assert_eq!(rig.session_events(), vec![SessionEvent::listening()]);
+        assert_eq!(rig.mic.log.lock().unwrap().opened, 1);
+
+        // Partial transcripts reach the panel while listening (S4).
+        rig.recognizer.sink().partial("pri");
+        assert!(rig.recorder.seen().contains(&VoiceEvent::Partial("pri".into())));
+
+        // Turn one ends on silence and its transcript arrives before Waiting.
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        wait_until("the first transcript arrives", || rig.transcripts().len() == 1);
+        assert_eq!(rig.transcripts(), vec!["primera"]);
+        assert!(
+            rig.recorder.seen().iter().any(|event| matches!(event, VoiceEvent::Level(_))),
+            "levels are emitted while the session listens"
+        );
+        wait_until("the session waits", || rig.voice.session_waiting());
+        assert!(rig.session_events().contains(&SessionEvent::waiting()));
+
+        // Waiting ignores audio and late recognizer results (S6).
+        let fed = rig.recognizer.log.lock().unwrap().fed.len();
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        assert_eq!(rig.recognizer.log.lock().unwrap().fed.len(), fed, "waiting hears nothing");
+        assert_eq!(rig.transcripts(), vec!["primera"]);
+
+        // Back to listening: a fresh recognition answers the next turn (S3).
+        rig.voice.session_listen().unwrap();
+        assert_eq!(rig.session_events(), vec![SessionEvent::listening(), SessionEvent::waiting(), SessionEvent::listening()]);
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        wait_until("the second transcript arrives", || rig.transcripts().len() == 2);
+        assert_eq!(rig.transcripts(), vec!["primera", "segunda"]);
+
+        let log = rig.mic.log.lock().unwrap();
+        assert_eq!(log.overlap, 0, "two captures were open at once: {:?}", log.history);
+        assert_eq!(log.opened, 1, "one capture for the whole session");
+        assert_eq!(log.closed, 0, "the capture stays open between turns");
+        assert_eq!(log.selected.iter().filter(|sink| **sink == "recording").count(), 2);
+    }
+
+    #[test]
+    fn session_turn_keeps_the_partial_when_the_final_is_empty() {
+        let rig = granted();
+        rig.recognizer.saying_each(&[""]);
+        rig.session_start(300, 5_000).unwrap();
+        rig.recognizer.sink().partial(" hola ");
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        wait_until("the partial transcript arrives", || rig.transcripts().len() == 1);
+        assert_eq!(rig.transcripts(), vec!["hola"], "an empty final never replaces the partial");
+        assert!(rig.transcripts().iter().all(|text| !text.is_empty()));
+        wait_until("the session waits", || rig.voice.session_waiting());
+    }
+
+    #[test]
+    fn an_empty_turn_without_a_partial_keeps_listening() {
+        let rig = granted();
+        rig.recognizer.saying_each(&["", " despues "]);
+        rig.session_start(300, 5_000).unwrap();
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        wait_until("the empty turn returns to listening", || rig.session_events().len() == 2);
+        assert!(rig.transcripts().is_empty(), "an empty turn emits no transcript");
+        assert!(
+            rig.session_events().iter().all(|event| event.phase == "listening"),
+            "the session listens again instead of waiting: {:?}",
+            rig.session_events()
+        );
+        assert!(rig.voice.session_active());
+        assert!(!rig.voice.session_waiting());
+
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        wait_until("the next turn yields its transcript", || rig.transcripts() == vec!["despues"]);
+        assert_eq!(rig.mic.log.lock().unwrap().opened, 1, "the session keeps its capture");
+    }
+
+    #[test]
+    fn silence_without_speech_never_emits_a_transcript() {
+        let rig = granted();
+        rig.recognizer.saying_each(&["nunca"]);
+        rig.session_start(300, 5_000).unwrap();
+        rig.feed(0.0, 1_000);
+        assert!(rig.transcripts().is_empty(), "silence-only emits no empty transcript");
+        assert!(rig.session_events().iter().all(|event| event.phase != "waiting"));
+        assert!(rig.voice.session_active());
+        rig.voice.stop_session("user").unwrap();
+    }
+
+    #[test]
+    fn end_of_turn_respects_continuous_silence_ms() {
+        let rig = granted();
+        rig.recognizer.saying_each(&["hola"]);
+        rig.session_start(700, 5_000).unwrap();
+        rig.feed(SPEECH, 100);
+        rig.feed(0.0, 690);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(rig.transcripts().is_empty(), "690 ms of silence is not 700 ms");
+        rig.feed(0.0, 20);
+        wait_until("the turn ends after 700 ms", || rig.transcripts() == vec!["hola"]);
+    }
+
+    #[test]
+    fn idle_closes_the_session_with_reason_idle() {
+        let rig = granted();
+        rig.session_start(700, 200).unwrap();
+        rig.feed(0.0, 190);
+        assert!(rig.voice.session_active(), "190 ms has not reached the 200 ms idle timeout");
+        rig.feed(0.0, 20);
+        wait_until("the session closes on idle", || !rig.voice.session_active());
+        wait_until("the idle close is reported", || {
+            rig.session_events().iter().any(|event| event.phase == "closed" && event.reason.as_deref() == Some("idle"))
+        });
+        assert!(rig.transcripts().is_empty(), "idle close emits no transcript");
+        let log = rig.mic.log.lock().unwrap();
+        assert!(log.sink.is_none(), "the capture is detached on close");
+        assert_eq!(log.overlap, 0);
+    }
+
+    #[test]
+    fn stop_closes_the_session_with_reason_user_and_cancels_the_recognition() {
+        let rig = granted();
+        rig.session_start(700, 5_000).unwrap();
+        rig.voice.stop_session("user").unwrap();
+        assert!(!rig.voice.session_active());
+        assert_eq!(rig.recognizer.log.lock().unwrap().cancelled, 1, "in-flight recognition is cancelled cleanly");
+        assert!(rig.mic.log.lock().unwrap().sink.is_none(), "the capture is detached");
+        assert!(rig.session_events().iter().any(|event| {
+            !event.active && event.phase == "closed" && event.reason.as_deref() == Some("user")
+        }));
+        assert!(rig.transcripts().is_empty());
+    }
+
+    #[test]
+    fn waiting_phase_ignores_frames_and_late_results() {
+        let rig = granted();
+        rig.recognizer.saying_each(&["uno"]);
+        rig.session_start(300, 5_000).unwrap();
+        rig.feed(SPEECH, 100);
+        rig.feed(0.0, 300);
+        wait_until("the session waits", || rig.voice.session_waiting());
+        let old = rig.recognizer.sink();
+        let before = rig.recorder.seen();
+        rig.feed(SPEECH, 300);
+        rig.feed(0.0, 1_000);
+        old.partial("tarde");
+        old.finished("tarde");
+        assert_eq!(rig.recorder.seen(), before, "waiting produces no partial, transcript or level");
+        assert!(rig.voice.session_waiting());
+    }
+
+    #[test]
+    fn session_start_refuses_while_another_capture_owner_is_active() {
+        let rig = granted();
+        rig.session_start(300, 5_000).unwrap();
+        assert_eq!(rig.session_start(300, 5_000), Err(VoiceError::Busy));
+        rig.voice.stop_session("user").unwrap();
+
+        rig.recognizer.saying_each(&["nota"]);
+        rig.start().unwrap();
+        assert_eq!(rig.session_start(300, 5_000), Err(VoiceError::Busy), "a one-shot note owns the capture");
+        rig.voice.cancel().unwrap();
     }
 }

@@ -394,6 +394,17 @@ export function parseMacArgs(argv, env = process.env) {
 /** The name `create-signing-identity.sh` gives the self-signed certificate it creates. */
 export const LOCAL_IDENTITY = "Gentle Dot Local Signing";
 
+/**
+ * The `security find-identity -v -p codesigning` lines as { hash, name } entries. Signing with the
+ * hash works even when the common name carries characters codesign's name lookup does not match.
+ */
+export function parseSigningIdentities(output) {
+	return [...String(output).matchAll(/^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"/gm)].map((match) => ({
+		hash: match[1],
+		name: match[2],
+	}));
+}
+
 /** The identities a Mac can sign with: `Apple Development` first, the local self-signed next. */
 export function pickSigningIdentity(available) {
 	const apple = available.find((name) => name.startsWith("Apple Development:"));

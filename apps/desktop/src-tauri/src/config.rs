@@ -65,6 +65,15 @@ pub struct DesktopConfig {
     /// The words the detector listens for, editable in Settings so a phrase can be tried before
     /// it is worth training anything (S30.7).
     pub wake_phrase: String,
+    /// Continuous voice mode (S1): off until the user turns it on in Settings.
+    pub continuous_voice: bool,
+    /// Silence that ends a continuous listening turn (S4), in milliseconds.
+    pub continuous_silence_ms: u64,
+    /// How long a listening session waits without speech before it closes on its own (S8).
+    pub continuous_idle_ms: u64,
+    /// Whether a continuous session speaks replies aloud; off by default so a session stays
+    /// silent and fast until the user turns “Speak replies aloud” on.
+    pub continuous_speak: bool,
 }
 
 /// The microphone chosen in Settings (S4): the CoreAudio UID is the identity, the name is for
@@ -145,7 +154,30 @@ pub fn parse_config(
     let wake_word = file["wake_word"].as_bool().unwrap_or(false);
     // An empty or missing phrase is the default: listening for nothing would be worse.
     let wake_phrase = file["wake_phrase"].as_str().map(str::trim).filter(|text| !text.is_empty()).unwrap_or(DEFAULT_WAKE_PHRASE).to_string();
-    DesktopConfig { data_dir, port, shortcut, memory, voice_input, wake_word, wake_phrase }
+    let continuous_voice = file["continuous_voice"].as_bool().unwrap_or(false);
+    let continuous_silence_ms = file["continuous_silence_ms"]
+        .as_u64()
+        .filter(|ms| valid_continuous_silence(*ms))
+        .unwrap_or(DEFAULT_CONTINUOUS_SILENCE_MS);
+    let continuous_idle_ms = file["continuous_idle_ms"]
+        .as_u64()
+        .filter(|ms| valid_continuous_idle(*ms))
+        .unwrap_or(DEFAULT_CONTINUOUS_IDLE_MS);
+    // Missing or malformed reads as the default: silent until the user turns speech on.
+    let continuous_speak = file["continuous_speak"].as_bool().unwrap_or(DEFAULT_CONTINUOUS_SPEAK);
+    DesktopConfig {
+        data_dir,
+        port,
+        shortcut,
+        memory,
+        voice_input,
+        wake_word,
+        wake_phrase,
+        continuous_voice,
+        continuous_silence_ms,
+        continuous_idle_ms,
+        continuous_speak,
+    }
 }
 
 /// Nothing names a home folder, so there is nowhere to keep the app's data.
@@ -179,6 +211,23 @@ pub fn load_config() -> Result<DesktopConfig, String> {
 
 /// The phrase the detector listens for until the user types another one.
 pub const DEFAULT_WAKE_PHRASE: &str = "oye Doti";
+
+/// Continuous voice (S1, S4, S8): the defaults a fresh or partial `config.json` falls back to.
+pub const DEFAULT_CONTINUOUS_SILENCE_MS: u64 = 700;
+pub const DEFAULT_CONTINUOUS_IDLE_MS: u64 = 20_000;
+pub const DEFAULT_CONTINUOUS_SPEAK: bool = false;
+pub const MIN_CONTINUOUS_SILENCE_MS: u64 = 300;
+pub const MAX_CONTINUOUS_SILENCE_MS: u64 = 3_000;
+pub const MIN_CONTINUOUS_IDLE_MS: u64 = 5_000;
+pub const MAX_CONTINUOUS_IDLE_MS: u64 = 300_000;
+
+pub fn valid_continuous_silence(ms: u64) -> bool {
+    (MIN_CONTINUOUS_SILENCE_MS..=MAX_CONTINUOUS_SILENCE_MS).contains(&ms)
+}
+
+pub fn valid_continuous_idle(ms: u64) -> bool {
+    (MIN_CONTINUOUS_IDLE_MS..=MAX_CONTINUOUS_IDLE_MS).contains(&ms)
+}
 
 /// What the panel may type as a phrase: one to four words of letters and digits, each at least
 /// two characters. Long phrases are a paragraph, and one-letter words are noise.
@@ -323,6 +372,103 @@ pub fn save_wake_word(path: &Path, wake_word: bool) -> Result<(), String> {
     let text = with_wake_word(file.as_deref(), wake_word)?;
     write_private(path, &text).map_err(|error| format!("Gentle Dot cannot save config.json ({error})."))
 }
+
+/// The text of `config.json` with `continuous_voice` set and every other key kept.
+pub fn with_continuous_voice(file: Option<&str>, enabled: bool) -> Result<String, String> {
+    with_key(file, "continuous_voice", enabled.into())
+}
+
+/// The text of `config.json` with `continuous_silence_ms` set and every other key kept.
+pub fn with_continuous_silence_ms(file: Option<&str>, silence_ms: u64) -> Result<String, String> {
+    with_key(file, "continuous_silence_ms", silence_ms.into())
+}
+
+/// The text of `config.json` with `continuous_idle_ms` set and every other key kept.
+pub fn with_continuous_idle_ms(file: Option<&str>, idle_ms: u64) -> Result<String, String> {
+    with_key(file, "continuous_idle_ms", idle_ms.into())
+}
+
+/// The text of `config.json` with `continuous_speak` set and every other key kept.
+pub fn with_continuous_speak(file: Option<&str>, speak: bool) -> Result<String, String> {
+    with_key(file, "continuous_speak", speak.into())
+}
+
+/// The text of `config.json` with every continuous voice setting set and every other key kept.
+pub fn with_continuous_settings(
+    file: Option<&str>,
+    enabled: bool,
+    silence_ms: u64,
+    idle_ms: u64,
+    speak: bool,
+) -> Result<String, String> {
+    let text = with_continuous(file, enabled, silence_ms, idle_ms)?;
+    with_continuous_speak(Some(&text), speak)
+}
+
+/// The text of `config.json` with the whole continuous voice setting set and every other key kept.
+pub fn with_continuous(file: Option<&str>, enabled: bool, silence_ms: u64, idle_ms: u64) -> Result<String, String> {
+    let text = with_continuous_voice(file, enabled)?;
+    let text = with_continuous_silence_ms(Some(&text), silence_ms)?;
+    with_continuous_idle_ms(Some(&text), idle_ms)
+}
+
+/// Saves the continuous voice flag in `config.json`.
+pub fn save_continuous_voice(path: &Path, enabled: bool) -> Result<(), String> {
+    save_key(path, "continuous_voice", "continuous voice mode", enabled.into())
+}
+
+/// Saves the continuous voice end-of-turn silence in `config.json`.
+pub fn save_continuous_silence_ms(path: &Path, silence_ms: u64) -> Result<(), String> {
+    save_key(path, "continuous_silence_ms", "continuous silence", silence_ms.into())
+}
+
+/// Saves the continuous voice idle timeout in `config.json`.
+pub fn save_continuous_idle_ms(path: &Path, idle_ms: u64) -> Result<(), String> {
+    save_key(path, "continuous_idle_ms", "continuous idle timeout", idle_ms.into())
+}
+
+/// Saves whether continuous voice speaks replies aloud in `config.json`.
+pub fn save_continuous_speak(path: &Path, speak: bool) -> Result<(), String> {
+    save_key(path, "continuous_speak", "continuous speak replies", speak.into())
+}
+
+/// Saves every continuous voice setting in `config.json` in one private write, keeping every other
+/// key.
+pub fn save_continuous_settings(
+    path: &Path,
+    enabled: bool,
+    silence_ms: u64,
+    idle_ms: u64,
+    speak: bool,
+) -> Result<(), String> {
+    let file = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "Gentle Dot cannot read config.json ({error}), so the continuous voice settings were not saved."
+            ))
+        }
+    };
+    let text = with_continuous_settings(file.as_deref(), enabled, silence_ms, idle_ms, speak)?;
+    write_private(path, &text).map_err(|error| format!("Gentle Dot cannot save config.json ({error})."))
+}
+
+/// Saves the continuous voice settings in `config.json` in one private write, keeping every other
+/// key (the way `save_wake_word` does).
+pub fn save_continuous(path: &Path, enabled: bool, silence_ms: u64, idle_ms: u64) -> Result<(), String> {
+    let file = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "Gentle Dot cannot read config.json ({error}), so the continuous voice settings were not saved."
+            ))
+        }
+    };
+    let text = with_continuous(file.as_deref(), enabled, silence_ms, idle_ms)?;
+    write_private(path, &text).map_err(|error| format!("Gentle Dot cannot save config.json ({error})."))
+}
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -428,6 +574,10 @@ mod tests {
                 voice_input: None,
                 wake_word: false,
                 wake_phrase: DEFAULT_WAKE_PHRASE.into(),
+                continuous_voice: false,
+                continuous_silence_ms: DEFAULT_CONTINUOUS_SILENCE_MS,
+                continuous_idle_ms: DEFAULT_CONTINUOUS_IDLE_MS,
+                continuous_speak: DEFAULT_CONTINUOUS_SPEAK,
             }
         );
     }
@@ -521,6 +671,10 @@ mod tests {
                 voice_input: None,
                 wake_word: false,
                 wake_phrase: DEFAULT_WAKE_PHRASE.into(),
+                continuous_voice: false,
+                continuous_silence_ms: DEFAULT_CONTINUOUS_SILENCE_MS,
+                continuous_idle_ms: DEFAULT_CONTINUOUS_IDLE_MS,
+                continuous_speak: DEFAULT_CONTINUOUS_SPEAK,
             }
         );
         let config = parse_config(dir(), Some(&text), env_of(&[("GENTLE_DOT_PORT", "6000")]));
@@ -735,6 +889,102 @@ mod tests {
         let error = save_shortcut(&unreadable, "F5").unwrap_err();
         assert!(error.starts_with("Gentle Dot cannot read config.json"), "{error}");
         assert!(unreadable.is_dir());
+    }
+
+    #[test]
+    fn continuous_voice_parses_defaults_and_overrides() {
+        let defaults = parse_config(dir(), None, env_of(&[]));
+        assert!(!defaults.continuous_voice);
+        assert_eq!(defaults.continuous_silence_ms, DEFAULT_CONTINUOUS_SILENCE_MS);
+        assert_eq!(defaults.continuous_idle_ms, DEFAULT_CONTINUOUS_IDLE_MS);
+        let overrides = parse_config(
+            dir(),
+            Some(r#"{ "continuous_voice": true, "continuous_silence_ms": 1200, "continuous_idle_ms": 45000 }"#),
+            env_of(&[]),
+        );
+        assert!(overrides.continuous_voice);
+        assert_eq!(overrides.continuous_silence_ms, 1200);
+        assert_eq!(overrides.continuous_idle_ms, 45000);
+    }
+
+    #[test]
+    fn invalid_continuous_voice_values_fall_back_to_the_defaults() {
+        for file in [
+            r#"{ "continuous_voice": "yes", "continuous_silence_ms": "700", "continuous_idle_ms": null }"#,
+            r#"{ "continuous_silence_ms": 100, "continuous_idle_ms": 1000 }"#,
+            r#"{ "continuous_silence_ms": 9000, "continuous_idle_ms": 999999 }"#,
+        ] {
+            let config = parse_config(dir(), Some(file), env_of(&[]));
+            assert!(!config.continuous_voice, "{file}");
+            assert_eq!(config.continuous_silence_ms, DEFAULT_CONTINUOUS_SILENCE_MS, "{file}");
+            assert_eq!(config.continuous_idle_ms, DEFAULT_CONTINUOUS_IDLE_MS, "{file}");
+        }
+    }
+
+    #[test]
+    fn continuous_voice_setting_survives_a_save_and_reload() {
+        let text = with_continuous(Some(r#"{ "port": 5000, "wake_word": true }"#), true, 900, 30000).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["port"], 5000);
+        assert_eq!(json["wake_word"], true, "the other keys stay");
+        let config = parse_config(dir(), Some(&text), env_of(&[]));
+        assert!(config.continuous_voice);
+        assert_eq!(config.continuous_silence_ms, 900);
+        assert_eq!(config.continuous_idle_ms, 30000);
+
+        let dir = scratch("continuous");
+        let file = dir.join("config.json");
+        std::fs::write(&file, r#"{ "port": 5000 }"#).unwrap();
+        save_continuous(&file, true, 1100, 15000).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let config = parse_config(dir, Some(&saved), env_of(&[]));
+        assert!(config.continuous_voice);
+        assert_eq!(config.continuous_silence_ms, 1100);
+        assert_eq!(config.continuous_idle_ms, 15000);
+        assert_eq!(config.port, 5000, "every other key is kept");
+    }
+
+    #[test]
+    fn continuous_speak_defaults_false_and_parses_true() {
+        let defaults = parse_config(dir(), None, env_of(&[]));
+        assert!(!defaults.continuous_speak);
+        let missing = parse_config(dir(), Some(r#"{ "continuous_voice": true }"#), env_of(&[]));
+        assert!(!missing.continuous_speak, "a missing key keeps continuous voice silent");
+        let off = parse_config(dir(), Some(r#"{ "continuous_speak": false }"#), env_of(&[]));
+        assert!(!off.continuous_speak);
+        let on = parse_config(dir(), Some(r#"{ "continuous_speak": true }"#), env_of(&[]));
+        assert!(on.continuous_speak);
+        // Anything that is not a JSON boolean is no choice at all: the silent default wins.
+        for file in [
+            r#"{ "continuous_speak": "no" }"#,
+            r#"{ "continuous_speak": 0 }"#,
+            r#"{ "continuous_speak": null }"#,
+            r#"{ "continuous_speak": [] }"#,
+        ] {
+            assert!(!parse_config(dir(), Some(file), env_of(&[])).continuous_speak, "{file}");
+        }
+    }
+
+    #[test]
+    fn continuous_speak_survives_a_save_and_reload() {
+        let text = with_continuous_speak(Some(r#"{ "port": 5000, "continuous_voice": true }"#), true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["continuous_speak"], serde_json::json!(true));
+        assert_eq!(json["port"], 5000, "the other keys stay");
+        assert_eq!(json["continuous_voice"], true);
+        assert!(parse_config(dir(), Some(&text), env_of(&[])).continuous_speak);
+
+        let dir = scratch("continuous-speak");
+        let file = dir.join("config.json");
+        std::fs::write(&file, r#"{ "port": 5000 }"#).unwrap();
+        save_continuous_speak(&file, true).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let config = parse_config(dir.clone(), Some(&saved), env_of(&[]));
+        assert!(config.continuous_speak);
+        assert_eq!(config.port, 5000, "every other key is kept");
+        save_continuous_speak(&file, false).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(!parse_config(dir, Some(&saved), env_of(&[])).continuous_speak);
     }
 
     #[test]
