@@ -129,3 +129,12 @@ Config keys (`~/.gentle-dot/config.json`): `continuous_voice` (bool, false), `co
   identity's hash with its name and `package-mac.mjs` signs with the picked identity's hash, so
   plain `pnpm package:mac` keeps one designated requirement (verified: picked the Apple Development
   CN, signs with 09BE27D8C54A7D29B751D29CAE9E3924891A0AA7); 82 package tests pass.
+- L15 — Second bug found testing the installed build: after the first turn the chat stays in "Thinking…"
+  while the reply is already complete. Cause: a turn with a tool-call preamble assistant message
+  (`a1`) followed by the final answer (`a2`) left the streaming speech effect anchored on `a1`
+  (`stream.consumed > 0` blocked the retarget), so nothing was spoken for `a2` and
+  `voice_session_listen` was never called. Fix: when the streamed message is no longer streaming and
+  the newest assistant message is a different one, flush `a1`'s buffered remainder as sentences and
+  retarget the stream to `a2` with a fresh consumed/buffer/done state. Tests: preamble then final
+  answer speaks both and returns to listening; short unterminated reply flushes and returns; muted
+  turn returns to listening silently. Full pnpm test 1265 passed / 24 skipped, typecheck clean.

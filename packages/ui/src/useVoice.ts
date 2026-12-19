@@ -752,9 +752,23 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 				};
 				streamRef.current = stream;
 			} else if (stream.messageId !== reply.id) {
-				// A tool call can leave an empty assistant message before the answer: retarget the
-				// stream when nothing from the earlier message has been spoken yet.
-				if (stream.consumed === 0 && stream.queue.length === 0 && !stream.running) {
+				const previousId = stream.messageId;
+				const earlier = state.messages.find((m) => m.id === previousId);
+				if (!earlier || !earlier.streaming) {
+					// The message the stream followed finished (a tool-call preamble before the answer):
+					// flush what is left of it as complete sentences, then follow the new reply.
+					const { sentences } = takeSentences(stream.buffer, true);
+					for (const sentence of sentences) {
+						const piece = speakableText(sentence).slice(0, MAX_VOICE_TEXT);
+						if (piece) stream.queue.push(piece);
+					}
+					stream.messageId = reply.id;
+					stream.consumed = 0;
+					stream.buffer = "";
+					stream.done = false;
+				} else if (stream.consumed === 0 && stream.queue.length === 0 && !stream.running) {
+					// A tool call can leave an empty assistant message before the answer: retarget the
+					// stream when nothing from the earlier message has been spoken yet.
 					stream.messageId = reply.id;
 					stream.consumed = 0;
 					stream.buffer = "";

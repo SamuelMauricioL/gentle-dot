@@ -693,6 +693,100 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 		expect(sentOf("send")).toHaveLength(0);
 	});
 
+	it("follows the final answer after a tool-call preamble and returns to listening", async () => {
+		const spoken: string[] = [];
+		desktop({
+			onCommand: (command, args) => {
+				if (command === "speak_text") {
+					spoken.push((args as { text: string }).text);
+					return Promise.resolve();
+				}
+				return undefined;
+			},
+		});
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "check the file" });
+		server(
+			{ type: "user_message", messageId: "u1", text: "check the file" },
+			{ type: "agent_state", state: "thinking" },
+		);
+		expect(sentOf("send").map((m) => m.text)).toEqual(["check the file"]);
+		emit("voice://session", { active: true, phase: "waiting" });
+
+		server({ type: "message_delta", messageId: "a1", delta: "Checking" });
+		server({ type: "agent_state", state: "working" });
+		server({ type: "message_done", messageId: "a1", text: "Checking" });
+		server({ type: "message_delta", messageId: "a2", delta: "The file is ready." });
+		await waitFor(() => expect(spoken).toEqual(["Checking", "The file is ready."]));
+
+		server(
+			{ type: "message_done", messageId: "a2", text: "The file is ready." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(invoked("speak_text")).toHaveLength(2);
+		expect(spoken).toEqual(["Checking", "The file is ready."]);
+		await waitFor(() => expect(screen.getByText("Listening…")).toBeInTheDocument());
+		expect(screen.queryByText("Thinking…")).toBeNull();
+	});
+
+	it("speaks a single short reply with no sentence terminator and returns to listening", async () => {
+		const spoken: string[] = [];
+		desktop({
+			onCommand: (command, args) => {
+				if (command === "speak_text") {
+					spoken.push((args as { text: string }).text);
+					return Promise.resolve();
+				}
+				return undefined;
+			},
+		});
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		server({ type: "user_message", messageId: "u1", text: "hola" }, { type: "agent_state", state: "thinking" });
+		emit("voice://session", { active: true, phase: "waiting" });
+
+		server({ type: "message_delta", messageId: "a1", delta: "Listo" });
+		server(
+			{ type: "message_done", messageId: "a1", text: "Listo" },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(invoked("speak_text")).toHaveLength(1);
+		expect(spoken).toEqual(["Listo"]);
+	});
+
+	it("stays silent while muted during an active turn and still returns to listening", async () => {
+		desktop();
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		await userEvent.click(screen.getByRole("button", { name: "Mute spoken replies" }));
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		server({ type: "user_message", messageId: "u1", text: "hola" }, { type: "agent_state", state: "thinking" });
+		emit("voice://session", { active: true, phase: "waiting" });
+
+		server({ type: "message_delta", messageId: "a1", delta: "A quiet answer." });
+		server(
+			{ type: "message_done", messageId: "a1", text: "A quiet answer." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(invoked("speak_text")).toHaveLength(0);
+		await waitFor(() => expect(screen.getByText("Listening…")).toBeInTheDocument());
+		expect(screen.queryByText("Thinking…")).toBeNull();
+	});
+
 	it("speaks a streaming reply sentence by sentence and returns to listening after the last chunk", async () => {
 		const spoken: string[] = [];
 		const releases: (() => void)[] = [];
