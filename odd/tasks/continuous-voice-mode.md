@@ -122,3 +122,10 @@ Config keys (`~/.gentle-dot/config.json`): `continuous_voice` (bool, false), `co
   never emit an empty transcript; on empty text cancel the feed and return to listening on the same
   capture (via `session_listen`); the UI also treats an empty session transcript by re-listening
   instead of showing the error note. Tests added on both sides.
+- L14 — Signing follow-up: the previous session's stable permissions came from a valid ASCII-named
+  Apple Development identity (`samuelmauriciolaime@gmail.com`), now expired; the only valid identity
+  has an accented CN the packaging script could not pass to codesign by name, so the builds here
+  signed with `--sign <sha1>`. Fix: `parseSigningIdentities` in `scripts/package/lib.mjs` reads each
+  identity's hash with its name and `package-mac.mjs` signs with the picked identity's hash, so
+  plain `pnpm package:mac` keeps one designated requirement (verified: picked the Apple Development
+  CN, signs with 09BE27D8C54A7D29B751D29CAE9E3924891A0AA7); 82 package tests pass.
