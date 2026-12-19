@@ -592,12 +592,20 @@ describe("reviewing a dictation before sending (the default)", () => {
 
 describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => {
 	const continuousStatus = (
-		patch: Partial<{ enabled: boolean; available: boolean; reason: string; silenceMs: number; idleMs: number }> = {},
+		patch: Partial<{
+			enabled: boolean;
+			available: boolean;
+			reason: string;
+			silenceMs: number;
+			idleMs: number;
+			speak: boolean;
+		}> = {},
 	) => ({
 		enabled: true,
 		available: true,
 		silenceMs: 700,
 		idleMs: 20_000,
+		speak: true,
 		...patch,
 	});
 	const invoked = (command: string) => h.invoke.mock.calls.filter(([c]) => c === command);
@@ -629,6 +637,109 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 		await userEvent.click(talk());
 		expect(invoked("voice_start")).toHaveLength(1);
 		expect(invoked("voice_session_start")).toHaveLength(0);
+	});
+
+	it("still reads a mode-off dictation reply aloud even when speak replies is off", async () => {
+		const spoken: string[] = [];
+		desktop({
+			continuous: continuousStatus({ enabled: false, speak: false }),
+			stopText: "hi",
+			onCommand: (command, args) => {
+				if (command === "speak_text") {
+					spoken.push((args as { text: string }).text);
+					return Promise.resolve();
+				}
+				return undefined;
+			},
+		});
+		render(<Harness initial={withVoice(false)} />);
+		await waitFor(() => expect(talk()).toBeEnabled());
+		await userEvent.click(talk());
+		await userEvent.click(await screen.findByRole("button", { name: "Stop and send" }));
+		server(
+			{ type: "user_message", messageId: "u1", text: "hi" },
+			{ type: "agent_state", state: "thinking" },
+			{ type: "message_done", messageId: "a1", text: "Hello there." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(spoken).toEqual(["Hello there."]));
+		expect(invoked("voice_session_listen")).toHaveLength(0);
+	});
+
+	it("stays silent but returns to listening when speak replies is off in a session", async () => {
+		desktop({ continuous: continuousStatus({ speak: false }) });
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		server({ type: "user_message", messageId: "u1", text: "hola" }, { type: "agent_state", state: "thinking" });
+		emit("voice://session", { active: true, phase: "waiting" });
+		server(
+			{ type: "message_delta", messageId: "a1", delta: "Listo." },
+			{ type: "message_done", messageId: "a1", text: "Listo." },
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(invoked("speak_text")).toHaveLength(0);
+		await waitFor(() => expect(screen.getByText("Listening…")).toBeInTheDocument());
+		expect(screen.queryByText("Thinking…")).toBeNull();
+	});
+
+	it("silences the rest of the turn when speak replies is turned off mid-session and still returns to listening", async () => {
+		const spoken: string[] = [];
+		const releases: (() => void)[] = [];
+		let current = continuousStatus({ speak: true });
+		let stops = 0;
+		desktop({
+			onCommand: (command, args) => {
+				if (command === "voice_continuous_status") return current;
+				if (command === "speak_text") {
+					spoken.push((args as { text: string }).text);
+					return new Promise<void>((resolve) => releases.push(resolve));
+				}
+				if (command === "stop_speaking") {
+					stops += 1;
+					return undefined;
+				}
+				return undefined;
+			},
+		});
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		await userEvent.click(startButton);
+		await waitFor(() => expect(invoked("voice_session_start")).toHaveLength(1));
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "hola" });
+		server({ type: "user_message", messageId: "u1", text: "hola" }, { type: "agent_state", state: "thinking" });
+		emit("voice://session", { active: true, phase: "waiting" });
+		server({ type: "message_delta", messageId: "a1", delta: "First sentence here. Second " });
+		await waitFor(() => expect(spoken).toEqual(["First sentence here."]));
+		const stopsBefore = stops;
+		current = continuousStatus({ speak: false });
+		act(() => {
+			window.dispatchEvent(new Event("gentle-dot:continuous-voice-changed"));
+		});
+		await waitFor(() => expect(stops).toBeGreaterThan(stopsBefore));
+		await act(async () => {
+			releases.shift()?.();
+		});
+		server(
+			{ type: "message_delta", messageId: "a1", delta: "sentence is longer." },
+			{
+				type: "message_done",
+				messageId: "a1",
+				text: "First sentence here. Second sentence is longer.",
+			},
+			{ type: "agent_state", state: "idle" },
+		);
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(spoken).toEqual(["First sentence here."]);
+		expect(invoked("speak_text")).toHaveLength(1);
+		await waitFor(() => expect(screen.getByText("Listening…")).toBeInTheDocument());
 	});
 
 	it("starts a session from the mic and stops it when active", async () => {

@@ -27,6 +27,7 @@ const h = vi.hoisted(() => ({
 	continuousReason: undefined as string | undefined,
 	silenceMs: 700,
 	idleMs: 20_000,
+	speak: true,
 	continuousSetResult: undefined as undefined | ((args: Record<string, unknown>) => Promise<unknown>),
 }));
 
@@ -114,6 +115,7 @@ beforeEach(() => {
 	h.continuousReason = undefined;
 	h.silenceMs = 700;
 	h.idleMs = 20_000;
+	h.speak = true;
 	h.continuousSetResult = undefined;
 	h.listeners = new Map();
 	h.state = { ...initialState, connection: "open", agentState: "idle" };
@@ -153,6 +155,7 @@ beforeEach(() => {
 					...(h.continuousReason ? { reason: h.continuousReason } : {}),
 					silenceMs: h.silenceMs,
 					idleMs: h.idleMs,
+					speak: h.speak,
 				};
 			case "voice_continuous_set": {
 				const patch = (args ?? {}) as Record<string, unknown>;
@@ -162,12 +165,14 @@ beforeEach(() => {
 				if (typeof patch.enabled === "boolean") h.continuousEnabled = patch.enabled;
 				if (typeof patch.silenceMs === "number") h.silenceMs = patch.silenceMs;
 				if (typeof patch.idleMs === "number") h.idleMs = patch.idleMs;
+				if (typeof patch.speak === "boolean") h.speak = patch.speak;
 				return {
 					enabled: h.continuousEnabled,
 					available: h.continuousAvailable,
 					...(h.continuousReason ? { reason: h.continuousReason } : {}),
 					silenceMs: h.silenceMs,
 					idleMs: h.idleMs,
+					speak: h.speak,
 				};
 			}
 			default:
@@ -622,5 +627,38 @@ describe("continuous voice mode (S1, S7)", () => {
 		expect(invoked("voice_continuous_set")[0]?.[1]).toEqual({ silenceMs: 900, idleMs: 30_000 });
 		expect(h.silenceMs).toBe(900);
 		expect(h.idleMs).toBe(30_000);
+	});
+
+	it("shows Speak replies aloud on by default, turns it off, and follows the returned status", async () => {
+		h.continuousEnabled = true;
+		const section = await openContinuous();
+		const speak = within(section).getByLabelText("Speak replies aloud");
+		await waitFor(() => expect(speak).toBeEnabled());
+		expect(speak).toBeChecked();
+		await userEvent.click(speak);
+		await waitFor(() => expect(invoked("voice_continuous_set")).toHaveLength(1));
+		expect(invoked("voice_continuous_set")[0]?.[1]).toEqual({ speak: false });
+		await waitFor(() => expect(speak).not.toBeChecked());
+		expect(h.speak).toBe(false);
+		expect(within(section).getByRole("status")).toHaveTextContent("Saved. It applies right away.");
+	});
+
+	it("reflects the speak value the app returns from voice_continuous_set", async () => {
+		h.continuousEnabled = true;
+		h.speak = false;
+		h.continuousSetResult = async () => ({
+			enabled: true,
+			available: true,
+			speak: false,
+			silenceMs: 700,
+			idleMs: 20_000,
+		});
+		const section = await openContinuous();
+		const speak = within(section).getByLabelText("Speak replies aloud");
+		await waitFor(() => expect(speak).toBeEnabled());
+		expect(speak).not.toBeChecked();
+		await userEvent.click(speak);
+		await waitFor(() => expect(invoked("voice_continuous_set")[0]?.[1]).toEqual({ speak: true }));
+		await waitFor(() => expect(speak).not.toBeChecked());
 	});
 });

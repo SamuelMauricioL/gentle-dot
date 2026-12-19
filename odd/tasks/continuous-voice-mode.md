@@ -138,3 +138,10 @@ Config keys (`~/.gentle-dot/config.json`): `continuous_voice` (bool, false), `co
   retarget the stream to `a2` with a fresh consumed/buffer/done state. Tests: preamble then final
   answer speaks both and returns to listening; short unterminated reply flushes and returns; muted
   turn returns to listening silently. Full pnpm test 1265 passed / 24 skipped, typecheck clean.
+- L16 — User asked to stop the assistant speaking on every reply as part of continuous mode. Added
+  `continuous_speak: bool` (default true) to the desktop config and the continuous status/patch
+  (`speak`); no new Tauri command. Settings → Continuous voice mode has a "Speak replies aloud"
+  checkbox; with it off (or the header mute on) a continuous session skips streaming and turn-end
+  speech but still finishes the turn and calls `voice_session_listen`; the mode-off dictation
+  read-aloud path is unchanged. Rust tests 691 passed / 4 ignored, clippy exit 0; pnpm typecheck
+  clean, full suite 1270 passed / 24 skipped.

@@ -37,6 +37,8 @@ export interface VoiceContinuous {
 	reason?: string;
 	silenceMs: number;
 	idleMs: number;
+	/** Whether a continuous session speaks replies aloud; off keeps the turn loop fast. */
+	speak: boolean;
 }
 
 /** The continuous voice session as the chat shows it (S2, S3, S9). */
@@ -162,6 +164,7 @@ const NO_CONTINUOUS: ContinuousVoiceStatus = {
 	available: false,
 	silenceMs: 700,
 	idleMs: 20_000,
+	speak: true,
 };
 const CLOSED_SESSION: SessionSnapshot = { active: false, phase: "closed" };
 
@@ -201,11 +204,6 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 
 	const source = chooseSource(desktop, state.voice.transcribe, native);
 
-	const applyContinuous = useCallback((status: ContinuousVoiceStatus) => {
-		continuousNow.current = status;
-		setContinuousState(status);
-	}, []);
-
 	const setSession = useCallback((next: SessionSnapshot) => {
 		sessionNow.current = next;
 		setSessionState(next);
@@ -239,6 +237,18 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		if (inDesktop()) void stopSpeakingNative().catch(() => undefined);
 		setSpeaking(false);
 	}, []);
+
+	const applyContinuous = useCallback(
+		(status: ContinuousVoiceStatus) => {
+			const previous = continuousNow.current;
+			continuousNow.current = status;
+			setContinuousState(status);
+			// Turning spoken replies off mid-turn silences what is sounding; the turn still ends by
+			// returning the session to listening.
+			if (previous.speak && !status.speak && sessionNow.current.active) silenceSpeech();
+		},
+		[silenceSpeech],
+	);
 
 	const cancelStream = useCallback(() => {
 		const current = streamRef.current;
@@ -299,7 +309,7 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 					state.queue.length > 0
 				) {
 					const sentence = state.queue.shift()!;
-					if (mutedNow.current) continue;
+					if (mutedNow.current || !continuousNow.current.speak) continue;
 					setSpeaking(true);
 					try {
 						// The desktop's `say` resolves when it finishes, so the sentences play in order (S6).

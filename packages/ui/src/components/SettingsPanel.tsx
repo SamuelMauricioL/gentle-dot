@@ -167,6 +167,29 @@ export function SettingsPanel({ close }: { close: () => void }) {
 		);
 	}, [continuousSilence, continuousIdle, applyContinuous]);
 
+	const setContinuousSpeak = useCallback(
+		(speak: boolean) => {
+			setContinuousError(undefined);
+			setContinuousSaved(false);
+			setContinuousSaving(true);
+			voiceContinuousSet({ speak }).then(
+				(status) => {
+					if (!live.current) return;
+					applyContinuous(status);
+					window.dispatchEvent(new Event(VOICE_CONTINUOUS_CHANGED_EVENT));
+					setContinuousSaving(false);
+					setContinuousSaved(true);
+				},
+				(error: unknown) => {
+					if (!live.current) return;
+					setContinuousError(reasonOf(error, "Gentle Dot could not change continuous voice mode."));
+					setContinuousSaving(false);
+				},
+			);
+		},
+		[applyContinuous],
+	);
+
 	useEffect(() => {
 		live.current = true;
 		loadShortcut().then(
@@ -580,6 +603,16 @@ export function SettingsPanel({ close }: { close: () => void }) {
 						{continuous.reason ?? "Continuous voice mode is not available on this computer."}
 					</p>
 				) : null}
+				<label>
+					<input
+						type="checkbox"
+						aria-label="Speak replies aloud"
+						checked={continuous?.speak !== false}
+						disabled={continuous === undefined || continuous.available === false || continuousSaving}
+						onChange={(event) => setContinuousSpeak(event.target.checked)}
+					/>
+					<span>Speak replies aloud</span>
+				</label>
 				{continuous?.enabled === true ? (
 					<>
 						<label className="settings-phrase">

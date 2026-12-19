@@ -213,17 +213,20 @@ export interface ContinuousVoiceStatus {
 	reason?: string;
 	silenceMs: number;
 	idleMs: number;
+	speak: boolean;
 }
 
 export interface ContinuousVoicePatch {
 	enabled?: boolean;
 	silenceMs?: number;
 	idleMs?: number;
+	speak?: boolean;
 }
 
 const CONTINUOUS_UNAVAILABLE = "Continuous voice mode is not available on this computer.";
 const DEFAULT_SILENCE_MS = 700;
 const DEFAULT_IDLE_MS = 20_000;
+const DEFAULT_SPEAK = true;
 
 function continuousStatusOf(
 	status: Partial<ContinuousVoiceStatus> | undefined | null,
@@ -240,6 +243,7 @@ function continuousStatusOf(
 		...(typeof status?.reason === "string" && status.reason ? { reason: status.reason } : {}),
 		silenceMs,
 		idleMs,
+		speak: typeof status?.speak === "boolean" ? status.speak : DEFAULT_SPEAK,
 	};
 }
 
@@ -254,6 +258,7 @@ export async function voiceContinuousStatus(): Promise<ContinuousVoiceStatus> {
 			reason: typeof error === "string" && error ? error : CONTINUOUS_UNAVAILABLE,
 			silenceMs: DEFAULT_SILENCE_MS,
 			idleMs: DEFAULT_IDLE_MS,
+			speak: DEFAULT_SPEAK,
 		};
 	}
 }
