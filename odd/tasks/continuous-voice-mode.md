@@ -110,3 +110,6 @@ Config keys (`~/.gentle-dot/config.json`): `continuous_voice` (bool, false), `co
 - L11 — Delivery choice: the candidate is ~2675 authored lines, past the ~400-line slice; the user
   asked for one PR with all the changes, so it ships as one PR and the slice boundary is recorded
   here (Rust engine commit vs UI/docs commit) for review.
+- L12 — Assess (`gentle_review assess`, committed range vs `941e132`): risk medium, `reviewDue:
+  false` (under budget), no native review due; PR #4 opened at
+  https://github.com/SamuelMauricioL/gentle-dot/pull/4 (`feat/continuous-voice-mode` -> `main`).
