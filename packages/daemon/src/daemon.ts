@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { extname, join, resolve, sep } from "node:path";
 import type { Duplex } from "node:stream";
+import { fileURLToPath } from "node:url";
 import type { McpTransport } from "@earendil-works/pi-mcp";
 import {
 	type AttachmentLimits,
@@ -120,6 +121,11 @@ export interface DotDaemon {
 }
 
 const HELLO_TIMEOUT_MS = 5000;
+/**
+ * The Orca agent bridge, resolved beside this file so the bundled `cli.mjs` and the unbundled
+ * sources both point at `extensions/orca-agents.ts` (docs/orca-agents.md).
+ */
+const ORCA_AGENTS = fileURLToPath(new URL("./extensions/orca-agents.ts", import.meta.url));
 const CONTENT_TYPES: Record<string, string> = {
 	".html": "text/html; charset=utf-8",
 	".js": "text/javascript; charset=utf-8",
@@ -312,6 +318,10 @@ async function startClaimedDaemon(
 			...identityArgs(options.dataDir),
 			...folderArgs,
 			...guardArgs,
+			// Registers its tools only where the Orca CLI is installed (docs/orca-agents.md). Resolved
+			// from here, beside the bundled `cli.mjs`, exactly like the approval guard's path.
+			"-e",
+			ORCA_AGENTS,
 			...(herdrSocket ? ["-e", HERDR_WATCH] : []),
 			...(options.agentExtraArgs ?? []),
 		],

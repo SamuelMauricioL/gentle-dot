@@ -106,6 +106,7 @@ describe.skipIf(skipBuild)("build:runtime", () => {
 				"daemon/cli.mjs",
 				"daemon/extensions/approval-guard.ts",
 				"daemon/extensions/herdr-watch.ts",
+				"daemon/extensions/orca-agents.ts",
 				"daemon/extensions/screenshot-context.ts",
 				"daemon/identity.md",
 				...(windows ? ["daemon/native/windows-stop.node"] : []),
