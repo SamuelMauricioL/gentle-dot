@@ -73,6 +73,7 @@ docs/               design, deployment guide, security checklist
 - On daemon shutdown: closes child stdin, waits up to 5s, then SIGTERM.
 - The executable is configurable (`GENTLE_DOT_AGENT_BIN`) so tests can use a fake agent that speaks the same JSONL protocol.
 - Another pane finishing reaches the assistant through `extensions/herdr-watch.ts`: when herdr is on the machine, the daemon passes the engine its socket (`GENTLE_DOT_HERDR_SOCKET`) and loads the watcher with `-e`, so a pane that settles after a real run produces a turn the assistant answers from that pane's session file. Without herdr the extension is not loaded and nothing changes; the three routes, their limits and the open UI decision are in [`herdr-agent-events.md`](herdr-agent-events.md).
+- The agents the user has open in Orca reach the assistant through `extensions/orca-agents.ts`, loaded with `-e`: `orca_show_agent` brings one forward and selects its tab (a terminal tab through `terminal switch`; a chat tab cannot be selected by Orca's CLI and the tool says so), and `orca_new_session` starts a focused session on a named project through `orca agent launch --focus`. On a machine without the Orca CLI the extension registers nothing. What each Orca command can select is in [`orca-agents.md`](orca-agents.md).
 
 ## 4. Protocol v1 (client <-> daemon)
 
