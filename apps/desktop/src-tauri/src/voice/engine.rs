@@ -52,6 +52,14 @@ impl Recognizer for Preferred {
         self.pick().map_or(Err(VoiceError::NoModel), |engine| engine.availability())
     }
 
+    fn engine_available(&self) -> Result<(), VoiceError> {
+        if self.engine() == EngineName::None {
+            Err(VoiceError::NoModel)
+        } else {
+            Ok(())
+        }
+    }
+
     fn authorization(&self) -> Authorization {
         self.pick().map_or(Authorization::Authorized, |engine| engine.authorization())
     }

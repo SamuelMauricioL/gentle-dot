@@ -76,6 +76,8 @@ pub const STARTED_EVENT: &str = "voice://started";
 /// same way it sends one it stopped.
 pub const STATE_EVENT: &str = "voice://state";
 pub const TRANSCRIPT_EVENT: &str = "voice://transcript";
+/// The continuous session lifecycle (S3, S6, S8): `{active, phase, reason?}`.
+pub const SESSION_EVENT: &str = "voice://session";
 /// The microphone list the panel shows, pushed whenever the Mac's devices change (S1, S2):
 /// `{devices:[{uid,name}], chosen, default}`, the same payload `voice_input_options` answers.
 pub const DEVICES_EVENT: &str = "voice://devices";
@@ -112,6 +114,29 @@ pub struct Transcript {
     pub text: String,
 }
 
+/// The `voice://session` payload: `{active, phase, reason?}` (S3, S6, S8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionEvent {
+    pub active: bool,
+    pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl SessionEvent {
+    pub fn listening() -> Self {
+        SessionEvent { active: true, phase: "listening".into(), reason: None }
+    }
+
+    pub fn waiting() -> Self {
+        SessionEvent { active: true, phase: "waiting".into(), reason: None }
+    }
+
+    pub fn closed(reason: impl Into<String>) -> Self {
+        SessionEvent { active: false, phase: "closed".into(), reason: Some(reason.into()) }
+    }
+}
+
 /// What the webview that started the recording hears.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VoiceEvent {
@@ -125,6 +150,8 @@ pub enum VoiceEvent {
     /// The whole state of voice input, so the panel mirrors it instead of keeping its own truth
     /// (T7): `{wake:{enabled,available,reason?,phrase}, capture:{phase}}`.
     State(serde_json::Value),
+    /// A continuous session transition (S3, S6, S8).
+    Session(SessionEvent),
 }
 
 impl VoiceEvent {
@@ -136,6 +163,7 @@ impl VoiceEvent {
             VoiceEvent::Started => STARTED_EVENT,
             VoiceEvent::Transcript(_) => TRANSCRIPT_EVENT,
             VoiceEvent::State(_) => STATE_EVENT,
+            VoiceEvent::Session(_) => SESSION_EVENT,
         }
     }
 
@@ -147,6 +175,7 @@ impl VoiceEvent {
             VoiceEvent::Started => serde_json::json!({}),
             VoiceEvent::Transcript(text) => serde_json::json!({ "text": text }),
             VoiceEvent::State(state) => state.clone(),
+            VoiceEvent::Session(event) => serde_json::to_value(event).unwrap_or_default(),
         }
     }
 }
@@ -315,6 +344,11 @@ pub trait Recognizer: Send + Sync {
     fn availability(&self) -> Result<(), VoiceError> {
         Ok(())
     }
+    /// Whether an engine is selected and can run at all, apart from permissions: preferred
+    /// wrappers answer from their own pick so continuous mode can check availability (S5).
+    fn engine_available(&self) -> Result<(), VoiceError> {
+        self.availability()
+    }
     /// The current permission, without prompting (`Authorized` when none is needed).
     fn authorization(&self) -> Authorization;
     /// Prompts when not yet determined. Blocks until the user answers: never on the main thread.
@@ -360,6 +394,21 @@ mod tests {
         assert_eq!((level.name(), level.payload()), ("voice://level", serde_json::json!({"level": 0.5})));
         let error = VoiceEvent::Error("no".into());
         assert_eq!((error.name(), error.payload()), ("voice://error", serde_json::json!({"message": "no"})));
+        let listening = VoiceEvent::Session(SessionEvent::listening());
+        assert_eq!(
+            (listening.name(), listening.payload()),
+            ("voice://session", serde_json::json!({"active": true, "phase": "listening"}))
+        );
+        let waiting = VoiceEvent::Session(SessionEvent::waiting());
+        assert_eq!(
+            (waiting.name(), waiting.payload()),
+            ("voice://session", serde_json::json!({"active": true, "phase": "waiting"}))
+        );
+        let closed = VoiceEvent::Session(SessionEvent::closed("idle"));
+        assert_eq!(
+            (closed.name(), closed.payload()),
+            ("voice://session", serde_json::json!({"active": false, "phase": "closed", "reason": "idle"}))
+        );
     }
 
     #[test]

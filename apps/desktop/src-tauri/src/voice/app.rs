@@ -53,11 +53,16 @@ const BUILT_IN_INPUT: &str = "BuiltInMicrophoneDevice";
 
 
 /// The commands, as registered in `build.rs` and granted to the panel.
-pub const COMMANDS: [&str; 13] = [
+pub const COMMANDS: [&str; 18] = [
     "voice_status",
     "voice_start",
     "voice_stop",
     "voice_cancel",
+    "voice_continuous_status",
+    "voice_continuous_set",
+    "voice_session_start",
+    "voice_session_stop",
+    "voice_session_listen",
     "voice_input_options",
     "voice_input_set",
     "voice_model_status",
@@ -417,6 +422,58 @@ impl VoiceInput {
     pub fn wake_phrase_set(&self, phrase: &str) -> Result<WakeStatus, String> {
         self.wake.as_ref().ok_or_else(|| UNSUPPORTED.to_string())?.set_phrase(phrase)
     }
+
+    /// `{enabled, available, reason?, silenceMs, idleMs}` (S1, S5, S7).
+    pub fn continuous_status(&self) -> ContinuousStatus {
+        self.wake
+            .as_ref()
+            .map_or_else(|| ContinuousStatus::unavailable(UNSUPPORTED), Wake::continuous_status)
+    }
+
+    /// Validates, applies and saves continuous voice settings, refusing to enable without a local
+    /// recognizer (S1, S5, S7). Turning it off closes an active session.
+    pub fn continuous_set(&self, enabled: Option<bool>, silence_ms: Option<u64>, idle_ms: Option<u64>) -> Result<ContinuousStatus, String> {
+        self.wake
+            .as_ref()
+            .ok_or_else(|| UNSUPPORTED.to_string())?
+            .continuous_set(enabled, silence_ms, idle_ms)
+    }
+
+    pub fn session_start(&self) -> Result<(), String> {
+        self.wake.as_ref().ok_or_else(|| UNSUPPORTED.to_string())?.session_start()
+    }
+
+    pub fn session_stop(&self) -> Result<(), String> {
+        self.wake.as_ref().ok_or_else(|| UNSUPPORTED.to_string())?.session_stop()
+    }
+
+    pub fn session_listen(&self) -> Result<(), String> {
+        self.wake.as_ref().ok_or_else(|| UNSUPPORTED.to_string())?.session_listen()
+    }
+}
+
+/// The `voice_continuous_status` / `voice_continuous_set` reply (S1, S5, S7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinuousStatus {
+    pub enabled: bool,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub silence_ms: u64,
+    pub idle_ms: u64,
+}
+
+impl ContinuousStatus {
+    fn unavailable(reason: impl Into<String>) -> Self {
+        ContinuousStatus {
+            enabled: false,
+            available: false,
+            reason: Some(reason.into()),
+            silence_ms: crate::config::DEFAULT_CONTINUOUS_SILENCE_MS,
+            idle_ms: crate::config::DEFAULT_CONTINUOUS_IDLE_MS,
+        }
+    }
 }
 
 /// The `wake_word_status` reply: `{enabled, available, reason?}`.
@@ -508,6 +565,11 @@ struct WakeInner {
     /// Why the last attempt to listen failed, cleared when one succeeds: the panel shows it, so
     /// the switch cannot claim to be listening while the microphone is gone (S1).
     failure: Mutex<Option<String>>,
+    /// Continuous voice mode (S1, S4, S8): off until the user turns it on in Settings, with its
+    /// end-of-turn silence and idle timeout.
+    continuous_enabled: AtomicBool,
+    continuous_silence_ms: AtomicU64,
+    continuous_idle_ms: AtomicU64,
 }
 
 impl Wake {
@@ -537,6 +599,9 @@ impl Wake {
                 phrase: Mutex::new(wake::Phrase::typed(&config.wake_phrase)),
                 generation: AtomicU64::new(0),
                 failure: Mutex::new(None),
+                continuous_enabled: AtomicBool::new(config.continuous_voice),
+                continuous_silence_ms: AtomicU64::new(config.continuous_silence_ms),
+                continuous_idle_ms: AtomicU64::new(config.continuous_idle_ms),
             }),
             detector: None,
             chime: wake::platform_chime(),
@@ -566,6 +631,154 @@ impl Wake {
             None => WakeStatus { enabled, available: true, reason: None, phrase: self.phrase().text },
             Some(reason) => WakeStatus { enabled, available: false, reason: Some(reason), phrase: self.phrase().text },
         }
+    }
+
+    fn continuous_enabled(&self) -> bool {
+        self.inner.continuous_enabled.load(Ordering::SeqCst)
+    }
+
+    fn continuous_silence_ms(&self) -> u64 {
+        self.inner.continuous_silence_ms.load(Ordering::SeqCst)
+    }
+
+    fn continuous_idle_ms(&self) -> u64 {
+        self.inner.continuous_idle_ms.load(Ordering::SeqCst)
+    }
+
+    fn set_continuous(&self, enabled: bool, silence_ms: u64, idle_ms: u64) {
+        self.inner.continuous_enabled.store(enabled, Ordering::SeqCst);
+        self.inner.continuous_silence_ms.store(silence_ms, Ordering::SeqCst);
+        self.inner.continuous_idle_ms.store(idle_ms, Ordering::SeqCst);
+    }
+
+    /// Why continuous mode cannot run: no backend or no recognizer engine selected (S5, S7).
+    fn continuous_reason(&self) -> Option<String> {
+        let Some(voice) = self.inner.voice.as_ref() else { return Some(UNSUPPORTED.to_string()) };
+        voice.engine_available().err().map(|error| error.to_string())
+    }
+
+    /// `{enabled, available, reason?, silenceMs, idleMs}` (S1, S5, S7).
+    pub fn continuous_status(&self) -> ContinuousStatus {
+        let reason = self.continuous_reason();
+        ContinuousStatus {
+            enabled: self.continuous_enabled(),
+            available: reason.is_none(),
+            reason,
+            silence_ms: self.continuous_silence_ms(),
+            idle_ms: self.continuous_idle_ms(),
+        }
+    }
+
+    /// Validates and applies the continuous settings, refusing to enable when no local recognizer
+    /// is available and keeping the config disabled (S5, S7). Persists in one private write.
+    pub fn continuous_set(&self, enabled: Option<bool>, silence_ms: Option<u64>, idle_ms: Option<u64>) -> Result<ContinuousStatus, String> {
+        let old_enabled = self.continuous_enabled();
+        let old_silence = self.continuous_silence_ms();
+        let old_idle = self.continuous_idle_ms();
+        let new_enabled = enabled.unwrap_or(old_enabled);
+        let new_silence = silence_ms.unwrap_or(old_silence);
+        let new_idle = idle_ms.unwrap_or(old_idle);
+        if !crate::config::valid_continuous_silence(new_silence) {
+            return Err(format!(
+                "Continuous silence must be between {} and {} ms.",
+                crate::config::MIN_CONTINUOUS_SILENCE_MS,
+                crate::config::MAX_CONTINUOUS_SILENCE_MS
+            ));
+        }
+        if !crate::config::valid_continuous_idle(new_idle) {
+            return Err(format!(
+                "Continuous idle timeout must be between {} and {} ms.",
+                crate::config::MIN_CONTINUOUS_IDLE_MS,
+                crate::config::MAX_CONTINUOUS_IDLE_MS
+            ));
+        }
+        if enabled == Some(true) {
+            if let Some(reason) = self.continuous_reason() {
+                return Err(reason);
+            }
+        }
+        self.set_continuous(new_enabled, new_silence, new_idle);
+        if let Err(error) = crate::config::save_continuous(&self.inner.config_file, new_enabled, new_silence, new_idle) {
+            self.set_continuous(old_enabled, old_silence, old_idle);
+            return Err(error);
+        }
+        if old_enabled && !new_enabled {
+            if let Some(voice) = &self.inner.voice {
+                if voice.session_active() {
+                    let _ = voice.stop_session("disabled");
+                }
+            }
+        }
+        Ok(self.continuous_status())
+    }
+
+    /// Opens a continuous session (S3): the same path the wake word uses and `voice_session_start`
+    /// calls. Refuses while off, unavailable, or while a session/note is already active.
+    pub fn session_start(&self) -> Result<(), String> {
+        if !self.continuous_enabled() {
+            return Err("Continuous voice mode is off.".to_string());
+        }
+        if let Some(reason) = self.continuous_reason() {
+            return Err(reason);
+        }
+        let voice = self.inner.voice.clone().ok_or_else(|| UNSUPPORTED.to_string())?;
+        if voice.session_active() {
+            return Err("A continuous voice session is already active.".to_string());
+        }
+        let events = self.session_events();
+        let device = self.device();
+        let silence = self.continuous_silence_ms();
+        let idle = self.continuous_idle_ms();
+        match voice.start_session(None, device.as_deref(), silence, idle, events) {
+            Ok(()) => {
+                self.log("session_started", serde_json::json!({}));
+                Ok(())
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                self.log("session_failed", serde_json::json!({ "reason": reason }));
+                if self.enabled() && !voice.busy() {
+                    self.resume();
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    /// Closes the active continuous session (S8).
+    pub fn session_stop(&self) -> Result<(), String> {
+        let voice = self.inner.voice.clone().ok_or_else(|| UNSUPPORTED.to_string())?;
+        voice.stop_session("user").map_err(|error| error.to_string())?;
+        self.log("session_stopped", serde_json::json!({}));
+        Ok(())
+    }
+
+    /// Returns a waiting session to Listening with a fresh recognition buffer (S3, S6).
+    pub fn session_listen(&self) -> Result<(), String> {
+        let voice = self.inner.voice.clone().ok_or_else(|| UNSUPPORTED.to_string())?;
+        voice.session_listen().map_err(|error| error.to_string())
+    }
+
+    /// Session events go to the panel and keep the wake supervisor in step (S8): after a close the
+    /// detector is re-armed when wake_word is on, and the capture is released when it is off.
+    fn session_events(&self) -> Events {
+        let wake = self.clone();
+        let panel = self.inner.events.clone();
+        Arc::new(move |event: VoiceEvent| {
+            let is_session = matches!(&event, VoiceEvent::Session(_));
+            let closed = matches!(&event, VoiceEvent::Session(session) if session.phase == "closed");
+            panel(event);
+            if is_session {
+                if closed {
+                    if wake.enabled() {
+                        wake.resume();
+                    } else if let Some(voice) = &wake.inner.voice {
+                        voice.shutdown();
+                    }
+                }
+                wake.announce();
+            }
+        })
     }
 
     /// The phrase the detector is listening for.
@@ -861,7 +1074,10 @@ impl Wake {
                         "variant": detection.variant,
                     }),
                 );
-                if let Err(error) = self.record() {
+                // S2, S3: with continuous mode on, the phrase opens a session instead of a
+                // one-shot note; off, the note path is exactly what it was.
+                let result = if self.continuous_enabled() { self.session_start() } else { self.record() };
+                if let Err(error) = result {
                     self.log("failed", serde_json::json!({ "reason": error }));
                 }
             }
@@ -954,6 +1170,10 @@ impl Wake {
                 continue;
             }
             let Some(voice) = delegate.inner.voice.clone() else { continue };
+            if voice.session_active() {
+                // A continuous session owns its own turn and idle timers on the capture (S3, S8).
+                continue;
+            }
             if voice.recording() || voice.starting() {
                 delegate.watch_note(&voice);
             } else if voice.listening() {
@@ -1266,6 +1486,50 @@ pub async fn voice_input_set(app: AppHandle, uid: Option<String>) -> Result<Inpu
 }
 
 #[tauri::command]
+pub async fn voice_continuous_status(app: AppHandle) -> Result<ContinuousStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<VoiceInput>().continuous_status())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Applies optional continuous voice settings (timings validated, enabling refused without a
+/// local recognizer) and answers the same status shape (S1, S5, S7).
+#[tauri::command]
+pub async fn voice_continuous_set(
+    app: AppHandle,
+    enabled: Option<bool>,
+    silence_ms: Option<u64>,
+    idle_ms: Option<u64>,
+) -> Result<ContinuousStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<VoiceInput>().continuous_set(enabled, silence_ms, idle_ms)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn voice_session_start(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<VoiceInput>().session_start())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn voice_session_stop(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<VoiceInput>().session_stop())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn voice_session_listen(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<VoiceInput>().session_listen())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub async fn wake_word_status(app: AppHandle) -> Result<WakeStatus, String> {
     blocking(app, |input| Ok(input.wake_status())).await
 }
@@ -1376,6 +1640,11 @@ mod tests {
                 "voice_start",
                 "voice_stop",
                 "voice_cancel",
+                "voice_continuous_status",
+                "voice_continuous_set",
+                "voice_session_start",
+                "voice_session_stop",
+                "voice_session_listen",
                 "voice_input_options",
                 "voice_input_set",
                 "voice_model_status",
@@ -1491,6 +1760,9 @@ mod tests {
             voice_input: None,
             wake_word: false,
             wake_phrase: crate::config::DEFAULT_WAKE_PHRASE.into(),
+            continuous_voice: false,
+            continuous_silence_ms: crate::config::DEFAULT_CONTINUOUS_SILENCE_MS,
+            continuous_idle_ms: crate::config::DEFAULT_CONTINUOUS_IDLE_MS,
             memory: Ok(crate::config::MemoryMode::DEFAULT),
         }
     }
@@ -2093,5 +2365,169 @@ mod tests {
         let line: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
         assert_eq!(line["event"], serde_json::json!("failed"));
         assert!(line["reason"].as_str().unwrap().contains("No microphone"), "{line}");
+    }
+
+    #[test]
+    fn continuous_and_session_commands_are_registered_and_granted() {
+        for command in [
+            "voice_continuous_status",
+            "voice_continuous_set",
+            "voice_session_start",
+            "voice_session_stop",
+            "voice_session_listen",
+        ] {
+            assert!(COMMANDS.contains(&command), "{command} is missing from COMMANDS");
+            assert!(include_str!("../../build.rs").contains(&format!("\"{command}\",")), "{command} is missing from build.rs");
+            assert!(include_str!("../shell.rs").contains(&format!("voice::{command}")), "{command} is missing from shell.rs");
+            let permission = format!("allow-{}", command.replace('_', "-"));
+            let capabilities: serde_json::Value =
+                serde_json::from_str(include_str!("../../capabilities/default.json")).unwrap();
+            assert!(capabilities.to_string().contains(&permission), "{permission} is not granted");
+        }
+    }
+
+    #[test]
+    fn continuous_set_refuses_enabling_without_a_recognizer_and_keeps_config_disabled() {
+        let dir = scratch("continuous-unavailable");
+        let mic = Arc::new(FakeMicrophone::granted());
+        let locate: Locate = Arc::new(|| None);
+        let loader: Loader = Arc::new(|_| Err("no model".into()));
+        let local = Arc::new(Parakeet::new(locate, loader));
+        let preferred = Arc::new(Preferred::new(local, None));
+        let voice = Voice::new(mic, preferred, Arc::new(FakeClock(AtomicU64::new(0))));
+        let wake = Wake::new(Some(voice), &config(dir.clone()), Recorder::default().events(), Arc::new(|| None));
+        let expected = VoiceError::NoModel.to_string();
+        let status = wake.continuous_status();
+        assert!(!status.enabled);
+        assert!(!status.available);
+        assert_eq!(status.reason.as_deref(), Some(expected.as_str()));
+        assert_eq!(status.silence_ms, crate::config::DEFAULT_CONTINUOUS_SILENCE_MS);
+        assert_eq!(status.idle_ms, crate::config::DEFAULT_CONTINUOUS_IDLE_MS);
+
+        let error = wake.continuous_set(Some(true), Some(900), Some(15000)).unwrap_err();
+        assert_eq!(error, expected);
+        let after = wake.continuous_status();
+        assert!(!after.enabled, "a refused enable leaves the mode off");
+        assert_eq!(after.silence_ms, crate::config::DEFAULT_CONTINUOUS_SILENCE_MS, "timings are not applied either");
+        let saved = std::fs::read_to_string(dir.join("config.json")).ok();
+        let parsed = crate::config::parse_config(dir.clone(), saved.as_deref(), |_| None);
+        assert!(!parsed.continuous_voice, "config stays disabled");
+    }
+
+    #[test]
+    fn continuous_set_validates_timings_persists_and_serializes_camel_case() {
+        let rig = wake_rig("continuous-set", true);
+        let status = rig.wake.continuous_set(Some(true), Some(900), Some(30_000)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&status).unwrap(),
+            serde_json::json!({
+                "enabled": true,
+                "available": true,
+                "silenceMs": 900,
+                "idleMs": 30000,
+            })
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(rig.dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["continuous_voice"], serde_json::json!(true));
+        assert_eq!(saved["continuous_silence_ms"], serde_json::json!(900));
+        assert_eq!(saved["continuous_idle_ms"], serde_json::json!(30000));
+
+        let silence = rig.wake.continuous_set(None, Some(299), None).unwrap_err();
+        assert!(silence.contains("300") && silence.contains("3000"), "{silence}");
+        let idle = rig.wake.continuous_set(None, None, Some(4000)).unwrap_err();
+        assert!(idle.contains("5000") && idle.contains("300000"), "{idle}");
+        let unchanged = rig.wake.continuous_status();
+        assert!(unchanged.enabled);
+        assert_eq!(unchanged.silence_ms, 900);
+        assert_eq!(unchanged.idle_ms, 30_000);
+    }
+
+    #[test]
+    fn turning_continuous_off_closes_an_active_session() {
+        let rig = wake_rig("continuous-disable", true);
+        assert!(rig.wake.session_start().is_err(), "continuous mode starts off");
+        rig.wake.continuous_set(Some(true), Some(300), Some(5000)).unwrap();
+        rig.wake.session_start().unwrap();
+        assert!(rig.wake.voice().unwrap().session_active());
+        rig.wake.continuous_set(Some(false), None, None).unwrap();
+        wait_until("the active session closes", || !rig.wake.voice().unwrap().session_active());
+        assert!(rig.recorder.seen().iter().any(|event| {
+            matches!(event, VoiceEvent::Session(session) if !session.active && session.phase == "closed" && session.reason.as_deref() == Some("disabled"))
+        }));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(rig.dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(saved["continuous_voice"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn the_wake_word_opens_a_continuous_session_when_enabled_and_rearms_after_close() {
+        let rig = wake_rig("continuous-wake", true);
+        rig.recognizer.saying_each(&["uno", "dos"]);
+        rig.wake.continuous_set(Some(true), Some(300), Some(5000)).unwrap();
+        rig.wake.set(true).unwrap();
+
+        rig.detector.detect(0.51);
+        rig.mic.sink().audio(&[0.2; 480]);
+        wait_until("the continuous session starts", || rig.wake.voice().is_some_and(|voice| voice.session_active()));
+        let voice = rig.wake.voice().unwrap();
+        assert!(voice.session_active());
+        assert!(!voice.recording(), "continuous mode opens a session, not a one-shot note");
+        assert!(rig.mic.log.lock().unwrap().recording(), "the session owns the capture");
+        assert!(rig.recorder.seen().iter().any(|event| {
+            matches!(event, VoiceEvent::Session(session) if session.active && session.phase == "listening")
+        }));
+        assert!(
+            rig.recorder.seen().iter().any(|event| matches!(event, VoiceEvent::State(state) if state["capture"]["phase"] == "recording")),
+            "voice://state reports the session capture as recording"
+        );
+
+        let sink = rig.mic.sink();
+        for _ in 0..10 {
+            sink.audio(&[0.05; 1_600]);
+        }
+        for _ in 0..4 {
+            sink.audio(&[0.0; 1_600]);
+        }
+        wait_until("the first transcript arrives", || {
+            rig.recorder.seen().iter().any(|event| matches!(event, VoiceEvent::Transcript(text) if text == "uno"))
+        });
+        wait_until("the session waits", || rig.wake.voice().is_some_and(|voice| voice.session_waiting()));
+        assert!(!rig.mic.log.lock().unwrap().listening(), "the wake detector is paused during a session");
+
+        rig.wake.session_stop().unwrap();
+        wait_until("the session closes", || !rig.wake.voice().unwrap().session_active());
+        assert!(rig.recorder.seen().iter().any(|event| {
+            matches!(event, VoiceEvent::Session(session) if !session.active && session.phase == "closed" && session.reason.as_deref() == Some("user"))
+        }));
+        wait_until("the detector listens again", || rig.mic.log.lock().unwrap().listening());
+        assert_eq!(rig.mic.log.lock().unwrap().overlap, 0, "one capture, never two open at once");
+    }
+
+    #[test]
+    fn with_continuous_off_the_wake_word_still_starts_a_one_shot_note() {
+        let rig = wake_rig("continuous-off-note", true);
+        *rig.recognizer.final_text.lock().unwrap() = Some(" hola ".into());
+        rig.wake.set(true).unwrap();
+        rig.detector.detect(0.51);
+        rig.mic.sink().audio(&[0.2; 480]);
+        wait_until("the note starts", || rig.mic.log.lock().unwrap().recording());
+        let voice = rig.wake.voice().unwrap();
+        assert!(voice.recording(), "continuous off keeps the one-shot woken note");
+        assert!(!voice.session_active());
+        assert!(rig.recorder.seen().iter().all(|event| !matches!(event, VoiceEvent::Session(_))));
+        assert_eq!(rig.chime.count(), 1, "the one-shot pip still plays");
+
+        let sink = rig.mic.sink();
+        for _ in 0..20 {
+            sink.audio(&[0.05; 1_600]);
+        }
+        for _ in 0..16 {
+            sink.audio(&[0.0; 1_600]);
+        }
+        wait_until("the transcript arrives", || {
+            rig.recorder.seen().iter().any(|event| matches!(event, VoiceEvent::Transcript(text) if text == "hola"))
+        });
+        wait_until("the detector listens again", || rig.mic.log.lock().unwrap().listening());
     }
 }

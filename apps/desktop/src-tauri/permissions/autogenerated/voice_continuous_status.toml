@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-voice-continuous-status"
+description = "Enables the voice_continuous_status command without any pre-configured scope."
+commands.allow = ["voice_continuous_status"]
+
+[[permission]]
+identifier = "deny-voice-continuous-status"
+description = "Denies the voice_continuous_status command without any pre-configured scope."
+commands.deny = ["voice_continuous_status"]
