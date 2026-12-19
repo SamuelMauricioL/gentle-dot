@@ -53,8 +53,17 @@ where `orca_new_session` reads it.
 
 ## Where the CLI is
 
-`orcaCliPath` resolves it in this order: `GENTLE_DOT_ORCA_CLI` when set, then `orca` (or `orca.cmd`
-/ `orca.exe` / `orca.bat` on Windows) on `PATH`, then the macOS app bundle
-(`/Applications/Orca.app/Contents/Resources/bin/orca`). When none exists the extension registers no
-tools and the assistant's prompt says nothing about Orca: a machine without Orca looks exactly as it
-did before.
+`orcaCliPath` resolves it in this order: `GENTLE_DOT_ORCA_CLI` when set, then `orca` (or `orca.exe`
+on Windows) on `PATH`, then the macOS app bundle, system-wide or per user
+(`~/Applications/Orca.app/Contents/Resources/bin/orca`). Windows batch shims (`orca.cmd`, `.bat`)
+are never selected: Node cannot start one without a shell and these tools never use a shell, so a
+Windows host whose CLI is only a shim needs `GENTLE_DOT_ORCA_CLI` pointing at an executable. When
+none exists the extension registers no tools and the assistant's prompt says nothing about Orca: a
+machine without Orca looks exactly as it did before — the shipped identity text is gated on those
+tools being available, so it never asks for tools the engine does not have.
+
+`orca_show_agent` only claims what Orca confirmed: `window focus` must report `focused: true` and
+`worktree activate` must report `activated: true`; otherwise the text says the window did not
+confirm the focus or the workspace did not switch, and the assistant is told to check before
+telling the user it is in front. A terminal agent whose handle cannot be found is reported as a
+missing terminal handle, never as the chat-tab limit.

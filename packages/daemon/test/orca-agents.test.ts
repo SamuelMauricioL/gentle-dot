@@ -110,6 +110,35 @@ describe("orcaCliPath", () => {
 			orcaCliPath({ env: { PATH: "/usr/bin" }, platform: "linux", isExecutable: () => false }),
 		).toBeUndefined();
 	});
+
+	it("finds the per-user macOS bundle without doubling Applications", () => {
+		const perUser = "/Users/x/Applications/Orca.app/Contents/Resources/bin/orca";
+		expect(
+			orcaCliPath({
+				env: { PATH: "/usr/bin" },
+				platform: "darwin",
+				home: "/Users/x",
+				isExecutable: (path) => path === perUser,
+			}),
+		).toBe(perUser);
+	});
+
+	it("never selects a Windows batch shim it cannot launch", () => {
+		expect(
+			orcaCliPath({
+				env: { PATH: "/tools" },
+				platform: "win32",
+				isExecutable: (path) => path === "/tools/orca.cmd" || path === "/tools/orca.bat",
+			}),
+		).toBeUndefined();
+		expect(
+			orcaCliPath({
+				env: { PATH: "/tools" },
+				platform: "win32",
+				isExecutable: (path) => path === "/tools/orca.cmd" || path === "/tools/orca.exe",
+			}),
+		).toBe("/tools/orca.exe");
+	});
 });
 
 describe("parseEnvelope", () => {
@@ -200,7 +229,7 @@ describe("showAgent", () => {
 			"agent list": envelope({ agents: [chatAgent, botAgent] }),
 			"window focus": envelope({ windowKey: "main", focused: true }),
 			"agent show": envelope({ kind: "chat", places: [{ ...chatAgent }] }),
-			"worktree activate": envelope({ navigated: true }),
+			"worktree activate": envelope({ activated: true }),
 		});
 		const text = await showAgent("fork nuestro", { cli: CLI, exec });
 		expect(calls).toContainEqual(["window", "focus", "main", "--json"]);
@@ -296,6 +325,43 @@ describe("showAgent", () => {
 		});
 		const text = await showAgent("New bot", { cli: CLI, exec });
 		expect(text).toContain("Orca is not running");
+	});
+
+	it("does not claim Orca is in front when the window refuses focus", async () => {
+		const { exec } = fakeOrca({
+			"agent list": envelope({ agents: [chatAgent] }),
+			"window focus": failure("window_unavailable", "no desktop window"),
+			"agent show": envelope({ kind: "chat", places: [{ ...chatAgent }] }),
+			"worktree activate": envelope({ activated: true }),
+		});
+		const text = await showAgent("fork nuestro", { cli: CLI, exec });
+		expect(text).toContain("did not confirm the focus");
+		expect(text).toContain("no desktop window");
+		expect(text).not.toContain("Orca is in front");
+	});
+
+	it("does not claim the workspace switched when Orca reports no activation", async () => {
+		const { exec } = fakeOrca({
+			"agent list": envelope({ agents: [chatAgent] }),
+			"window focus": envelope({ windowKey: "main", focused: true }),
+			"agent show": envelope({ kind: "chat", places: [{ ...chatAgent }] }),
+			"worktree activate": envelope({ activated: false }),
+		});
+		const text = await showAgent("fork nuestro", { cli: CLI, exec });
+		expect(text).toContain("did not switch");
+	});
+
+	it("names the missing handle when a terminal agent cannot be located", async () => {
+		const { exec } = fakeOrca({
+			"agent list": envelope({ agents: [terminalAgent] }),
+			"window focus": envelope({ windowKey: "main", focused: true }),
+			"agent show": envelope({ kind: "terminal", places: [{ ...terminalAgent, paneKey: undefined }] }),
+			"worktree ps": envelope({ worktrees: [] }),
+			"worktree activate": envelope({ activated: true }),
+		});
+		const text = await showAgent("arreglar el CI", { cli: CLI, exec });
+		expect(text).toContain("no terminal handle");
+		expect(text).not.toContain("chat tab");
 	});
 });
 

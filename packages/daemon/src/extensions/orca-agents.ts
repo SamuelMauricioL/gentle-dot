@@ -98,7 +98,9 @@ export function orcaCliPath(options: OrcaCliOptions = {}): string | undefined {
 	if (explicit) return explicit;
 	const isExecutable = options.isExecutable ?? executableFile;
 	const platform = options.platform ?? process.platform;
-	const names = platform === "win32" ? ["orca.cmd", "orca.exe", "orca.bat", "orca"] : ["orca"];
+	// Batch shims are left out on purpose: Node cannot start a `.cmd` or `.bat` without a shell,
+	// and these tools never run the CLI through one.
+	const names = platform === "win32" ? ["orca.exe", "orca"] : ["orca"];
 	const searchPath = env.PATH ?? env.Path ?? "";
 	for (const folder of searchPath.split(delimiter)) {
 		const trimmed = folder.trim().replace(/^"|"$/g, "");
@@ -110,7 +112,10 @@ export function orcaCliPath(options: OrcaCliOptions = {}): string | undefined {
 	}
 	if (platform === "darwin") {
 		const home = options.home ?? homedir();
-		for (const candidate of [join(home, "Applications", BUNDLE_CLI), BUNDLE_CLI]) {
+		for (const candidate of [
+			join(home, "Applications", "Orca.app", "Contents", "Resources", "bin", "orca"),
+			BUNDLE_CLI,
+		]) {
 			if (isExecutable(candidate)) return candidate;
 		}
 	}
@@ -287,8 +292,12 @@ export async function showAgent(query: string, deps: OrcaDeps): Promise<string> 
 	const agent = match.agent;
 	const id = agent.orcaSessionId ?? "";
 	const title = agent.title ?? id;
-	// Without this the selected tab can stay behind another app.
-	await run(exec, deps.cli, ["window", "focus", "main", "--json"]);
+	// Without this the selected tab can stay behind another app, so it is said only when confirmed.
+	const focus = await run(exec, deps.cli, ["window", "focus", "main", "--json"]);
+	const focused = focus.ok && asRecord(focus.result).focused === true;
+	const front = focused
+		? "Orca is in front"
+		: `Orca's window did not confirm the focus${focus.ok ? "" : `: ${focus.error.message}`}`;
 
 	if (agent.kind === "terminal") {
 		const shown = await run(exec, deps.cli, ["agent", "show", `orca_session_id:${id}`, "--json"]);
@@ -297,7 +306,9 @@ export async function showAgent(query: string, deps: OrcaDeps): Promise<string> 
 		if (handle) {
 			const switched = await run(exec, deps.cli, ["terminal", "switch", "--terminal", handle, "--json"]);
 			if (switched.ok && asRecord(switched.result).navigated !== false) {
-				return `Orca is in front with the terminal agent "${title}" selected (${handle}).`;
+				return focused
+					? `Orca is in front with the terminal agent "${title}" selected (${handle}).`
+					: `${front}, but the terminal agent "${title}" was selected (${handle}). Check that Orca is visible before telling the user.`;
 			}
 			const why = switched.ok ? "no Orca window confirmed the switch" : switched.error.message;
 			return `Orca could not show the terminal agent "${title}" (${handle}): ${why}.`;
@@ -307,7 +318,7 @@ export async function showAgent(query: string, deps: OrcaDeps): Promise<string> 
 	const worktreeId = agent.worktreeId ?? "";
 	let workspace: string;
 	if (worktreeId.startsWith("folder:")) {
-		workspace = "Orca's CLI cannot activate a folder workspace, so only its window is in front";
+		workspace = "Orca's CLI cannot activate a folder workspace";
 	} else if (worktreeId !== "") {
 		const activated = await run(exec, deps.cli, [
 			"worktree",
@@ -316,13 +327,18 @@ export async function showAgent(query: string, deps: OrcaDeps): Promise<string> 
 			`id:${worktreeId}`,
 			"--json",
 		]);
-		workspace = activated.ok
-			? "Orca is in front on its workspace"
-			: `Orca's window is in front but its workspace did not switch: ${activated.error.message}`;
+		if (activated.ok && asRecord(activated.result).activated === true) workspace = "Orca is on its workspace";
+		else {
+			const why = activated.ok ? "Orca reported no activation" : activated.error.message;
+			workspace = `its workspace did not switch (${why})`;
+		}
 	} else {
-		workspace = "Orca's window is in front";
+		workspace = "the agent names no workspace";
 	}
-	return `${workspace}, and the agent "${title}" (orca_session_id:${id}) lives there, but Orca's CLI cannot select a chat tab: tell the user the tab titled "${title}" is the one to open, or click it with screen control. Never say the tab is selected.`;
+	if (agent.kind === "terminal") {
+		return `${front}, ${workspace}, but the terminal agent "${title}" (orca_session_id:${id}) has no terminal handle Orca will report, so it could not be selected: tell the user the terminal tab is "${title}". Never say it is selected.`;
+	}
+	return `${front}, ${workspace}, and the agent "${title}" (orca_session_id:${id}) lives there, but Orca's CLI cannot select a chat tab: tell the user the tab titled "${title}" is the one to open, or click it with screen control. Never say the tab is selected.`;
 }
 
 export interface OpenSessionInput {

@@ -41,3 +41,10 @@ L5 (S4): "si dale crea el PR si hubo cambios por mergear a nuestro fork" -> deli
 `origin` (`SamuelMauricioL/gentle-dot`) `main`; the human asked for "el PR". Slice boundary: 996
 authored lines across 3 commits (2c8d9e3 code+tests+prompt, abdefaf docs, and this document), past the
 ~400-line advisory because a single behavior carries its tests.
+
+L6: Native review (lineage review-765fa851fa8a80d1, lenses resilience/readability/reliability) returned
+correction_required with six blocking findings and a 200-line correction budget; the plan declared 170
+diff lines. Corrected: identity.md now gates the Orca paragraph on the tools being available; Windows
+PATH lookup no longer selects `.cmd`/`.bat` shims this exec path cannot launch; `showAgent` claims
+only confirmed `focused: true` and `activated: true` and reports a missing terminal handle as such;
+the per-user macOS bundle path no longer doubles `Applications`.
