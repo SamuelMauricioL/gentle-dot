@@ -980,7 +980,8 @@ fn finalize_turn(inner: Arc<Inner>, sink_id: u64, feed: Arc<Mutex<Feed>>) {
         State::Session(session) => match &mut session.phase {
             Phase::Finalizing(fin) if fin.sink_id == sink_id => {
                 let answered = fin.final_text.is_some();
-                let text = fin.final_text.clone().unwrap_or_else(|| fin.transcript.clone()).trim().to_string();
+                let final_text = fin.final_text.as_deref().map(str::trim).filter(|text| !text.is_empty());
+                let text = final_text.map(|text| text.to_string()).unwrap_or_else(|| fin.transcript.trim().to_string());
                 session.phase = Phase::Waiting;
                 (text, session.events.clone(), answered)
             }
@@ -989,6 +990,15 @@ fn finalize_turn(inner: Arc<Inner>, sink_id: u64, feed: Arc<Mutex<Feed>>) {
         _ => return,
     };
     drop(state);
+    if text.is_empty() {
+        lock(&feed).cancel();
+        let voice = Voice {
+            inner: inner.clone(),
+            final_timeout: Duration::from_millis(inner.final_timeout_ms.load(Ordering::SeqCst)),
+        };
+        let _ = voice.session_listen();
+        return;
+    }
     if !answered {
         lock(&feed).cancel();
     }
@@ -1169,13 +1179,17 @@ impl Sink {
             match &mut *state {
                 State::Session(session) => match &mut session.phase {
                     Phase::Finalizing(fin) if fin.sink_id == self.recording => {
-                        fin.transcript = text.to_string();
+                        if !text.trim().is_empty() {
+                            fin.transcript = text.to_string();
+                        }
                         fin.final_text = Some(text.to_string());
                     }
                     _ => return,
                 },
                 State::Recording(session) | State::Stopping(session) if session.recording == self.recording => {
-                    session.transcript = text.to_string();
+                    if !text.trim().is_empty() {
+                        session.transcript = text.to_string();
+                    }
                     session.final_text = Some(text.to_string());
                 }
                 _ => return,
@@ -1914,6 +1928,43 @@ mod tests {
         assert_eq!(log.opened, 1, "one capture for the whole session");
         assert_eq!(log.closed, 0, "the capture stays open between turns");
         assert_eq!(log.selected.iter().filter(|sink| **sink == "recording").count(), 2);
+    }
+
+    #[test]
+    fn session_turn_keeps_the_partial_when_the_final_is_empty() {
+        let rig = granted();
+        rig.recognizer.saying_each(&[""]);
+        rig.session_start(300, 5_000).unwrap();
+        rig.recognizer.sink().partial(" hola ");
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        wait_until("the partial transcript arrives", || rig.transcripts().len() == 1);
+        assert_eq!(rig.transcripts(), vec!["hola"], "an empty final never replaces the partial");
+        assert!(rig.transcripts().iter().all(|text| !text.is_empty()));
+        wait_until("the session waits", || rig.voice.session_waiting());
+    }
+
+    #[test]
+    fn an_empty_turn_without_a_partial_keeps_listening() {
+        let rig = granted();
+        rig.recognizer.saying_each(&["", " despues "]);
+        rig.session_start(300, 5_000).unwrap();
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        wait_until("the empty turn returns to listening", || rig.session_events().len() == 2);
+        assert!(rig.transcripts().is_empty(), "an empty turn emits no transcript");
+        assert!(
+            rig.session_events().iter().all(|event| event.phase == "listening"),
+            "the session listens again instead of waiting: {:?}",
+            rig.session_events()
+        );
+        assert!(rig.voice.session_active());
+        assert!(!rig.voice.session_waiting());
+
+        rig.feed(SPEECH, 200);
+        rig.feed(0.0, 300);
+        wait_until("the next turn yields its transcript", || rig.transcripts() == vec!["despues"]);
+        assert_eq!(rig.mic.log.lock().unwrap().opened, 1, "the session keeps its capture");
     }
 
     #[test]

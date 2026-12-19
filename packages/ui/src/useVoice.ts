@@ -386,6 +386,10 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 		(transcript: string, always = false) => {
 			const text = transcript.trim();
 			if (!text) {
+				if (always && desktop && continuousNow.current.enabled && sessionNow.current.active) {
+					requestListen();
+					return;
+				}
 				finish(REASONS.empty);
 				return;
 			}
@@ -399,7 +403,7 @@ export function useVoice(state: DotState, send: Send): VoiceControls {
 			}
 			finish();
 		},
-		[send, finish],
+		[send, finish, requestListen, desktop],
 	);
 
 	const setSendOnStop = useCallback((next: boolean) => {

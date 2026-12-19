@@ -113,3 +113,12 @@ Config keys (`~/.gentle-dot/config.json`): `continuous_voice` (bool, false), `co
 - L12 — Assess (`gentle_review assess`, committed range vs `941e132`): risk medium, `reviewDue:
   false` (under budget), no native review due; PR #4 opened at
   https://github.com/SamuelMauricioL/gentle-dot/pull/4 (`feat/continuous-voice-mode` -> `main`).
+- L13 — Bug found by the user while testing the installed app: live partials show, then after the
+  end-of-turn silence the chat shows "I didn't catch anything. Try again." and the session receives
+  nothing more. Cause: an empty recognizer final (`final_text = Some("")`) overrode a non-empty
+  partial in `finalize_turn`, emitting `Transcript("")` and moving to Waiting; the UI treated the
+  empty transcript as `finish(REASONS.empty)` and never called `voice_session_listen`, so the
+  session stayed Waiting with the mic ignored. Fix: prefer a non-empty final else the partial;
+  never emit an empty transcript; on empty text cancel the feed and return to listening on the same
+  capture (via `session_listen`); the UI also treats an empty session transcript by re-listening
+  instead of showing the error note. Tests added on both sides.

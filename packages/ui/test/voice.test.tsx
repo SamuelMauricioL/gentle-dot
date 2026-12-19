@@ -678,6 +678,21 @@ describe("continuous voice mode on the desktop (S1, S2, S3, S6, S7, S9)", () => 
 		expect((screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).value).toBe("");
 	});
 
+	it("keeps listening without an error note when a session transcript comes back empty", async () => {
+		desktop();
+		render(<Harness initial={withVoice(false)} />);
+		const startButton = await screen.findByRole("button", { name: "Start voice session" });
+		await waitFor(() => expect(startButton).toBeEnabled());
+		emit("voice://session", { active: true, phase: "listening" });
+		await screen.findByText("Listening…");
+		emit("voice://transcript", { text: "" });
+		await waitFor(() => expect(invoked("voice_session_listen")).toHaveLength(1));
+		expect(screen.queryByText("I didn't catch anything. Try again.")).toBeNull();
+		expect(invoked("voice_session_stop")).toHaveLength(0);
+		expect(screen.getByText("Listening…")).toBeInTheDocument();
+		expect(sentOf("send")).toHaveLength(0);
+	});
+
 	it("speaks a streaming reply sentence by sentence and returns to listening after the last chunk", async () => {
 		const spoken: string[] = [];
 		const releases: (() => void)[] = [];
